@@ -28,14 +28,32 @@ func TestExecuteDoctor(t *testing.T) {
 	}
 }
 
-func TestExecuteScanScaffold(t *testing.T) {
+func TestExecuteScanValidChart(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	code := Execute([]string{"scan", "./chart"}, &out, &errBuf)
-	if code != ExitUsage {
-		t.Fatalf("expected exit %d, got %d", ExitUsage, code)
+	code := Execute([]string{"scan", "../../testdata/charts/valid", "-n", "test-ns"}, &out, &errBuf)
+	if code != ExitSuccess {
+		t.Fatalf("expected exit %d, got %d stderr=%s", ExitSuccess, code, errBuf.String())
 	}
-	if !strings.Contains(errBuf.String(), "Gate 1") {
-		t.Fatalf("expected gate 1 message, got %q", errBuf.String())
+	output := out.String()
+	for _, want := range []string{
+		"Rendered chart: valid-chart (0.1.0)",
+		"Namespace: test-ns",
+		"Resources: 2",
+		"Verification: static (local render only)",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("expected output to contain %q, got %q", want, output)
+		}
+	}
+
+	errOutput := errBuf.String()
+	for _, want := range []string{
+		"warning: hooks are not rendered in Gate 2 Part 1; hook resources are not analyzed",
+		"warning: CRDs are not included in Gate 2 Part 1 render; CRD resources may be unverified",
+	} {
+		if !strings.Contains(errOutput, want) {
+			t.Fatalf("expected stderr to contain %q, got %q", want, errOutput)
+		}
 	}
 }
 
