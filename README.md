@@ -1,31 +1,44 @@
 # HelmTrace
 
-HelmTrace is an open-source Kubernetes assurance CLI (foundation stage).
+HelmTrace is an open-source Kubernetes assurance CLI.
 
-## Gate 1 Status
+## Gate 2 Status
 
-This repository currently contains **Gate 1: Foundation only**.
+This repository currently contains the **Gate 2 / P0 Essential** local scan workflow.
 
 Implemented:
-- Go module and base project layout
-- Minimal Cobra CLI skeleton (`version`, `doctor`, `scan`/`analyze`/`compare` scaffolds)
-- Core finding model (`Finding`, `AnalysisResult`, check status, verification classes)
-- Basic interfaces for scanners, analyzers, runtime collectors, and reporters
-- Documented exit-code semantics
-- Focused unit tests for foundational models and CLI behavior
+- Go module and project layout
+- Cobra CLI (`version`, `doctor`, `scan`; `analyze`/`compare` planned scaffolds)
+- Local Helm chart render via Helm SDK (`ClientOnly`, no install/upgrade)
+- Manifest normalization and resource inventory
+- Core finding model with verification method/status and evidence source
+- Terminal reporter v1 (full and compact)
+- Core native security rules (privileged, runAsNonRoot/root, privilege escalation, dangerous capabilities, hostNetwork/PID/IPC, hostPath)
+- Rendered selector analysis (static only; no live Pod/EndpointSlice verification)
+- Static port consistency analysis Stage A (declared ports only; runtime listening not verified)
+- Scan orchestration with check status accounting and exit-code semantics
+- Unit/integration/CLI tests for Gate 2 scope
 
-Not implemented yet (future gates):
-- Helm chart rendering and manifest normalization
-- HelmTrace-native security/selector/port analyzers
-- Trivy/Kubescape integrations
-- Kubernetes API collection and release analysis
-- Runtime collectors and runtime verification
+Not implemented yet (later gates):
+- Kubernetes API live collectors / `analyze --release`
+- Runtime collectors/evidence
+- Trivy/Kubescape adapters
+- Compare workflow
+- JSON/SARIF output
 
 ## Build / Test
 
 ```bash
 go test ./...
 go build ./...
+```
+
+## Scan Usage
+
+```bash
+go run . scan ./chart -n default
+go run . scan ./chart -f values.yaml --set image.tag=latest
+go run . scan ./chart --compact --no-color
 ```
 
 ## Exit Codes
@@ -38,9 +51,21 @@ go build ./...
 
 ## Verification Model
 
-Findings must declare a verification method:
-- `static` - derived from local/chart/rendered/scanner file evidence
-- `kubernetes-api` - verified against live Kubernetes API objects
-- `runtime` - verified by runtime collector/evidence
+Every finding includes:
+- `verificationMethod`: `static | kubernetes-api | runtime`
+- `verificationStatus`: `Confirmed | Inferred | Not Verified`
+- `evidenceSource`: structured source reference
 
-Missing cluster/runtime access is never treated as a clean result; checks must be marked skipped/not verified with reason.
+Gate 2 `scan` is **static/local render only**. It explicitly reports skipped/not-verified checks for:
+- live Kubernetes API / EndpointSlice / live Pod verification
+- runtime listening/evidence
+- hooks/CRDs not rendered in Gate 2
+
+Missing cluster/runtime access is never treated as a clean result.
+
+## Limitations (Gate 2)
+
+- No Helm install/upgrade/delete/patch/modify actions.
+- Hooks and CRDs are not rendered/analyzed in Gate 2.
+- No live cluster or runtime verification in `scan`.
+- Selector/port analysis is based on rendered manifests only; no traffic/exploitation claims.

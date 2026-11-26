@@ -31,12 +31,12 @@ type RenderedFile struct {
 
 // RenderResult contains rendered chart output.
 type RenderResult struct {
-	ChartPath   string
-	ChartName   string
+	ChartPath    string
+	ChartName    string
 	ChartVersion string
-	Namespace   string
-	ReleaseName string
-	Files       []RenderedFile
+	Namespace    string
+	ReleaseName  string
+	Files        []RenderedFile
 }
 
 // Renderer renders local Helm charts. It performs local rendering only and does not contact a cluster.

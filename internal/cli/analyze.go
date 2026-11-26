@@ -9,9 +9,9 @@ import (
 func newAnalyzeCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "analyze",
-		Short: "Analyze an installed Helm release (Gate 1 scaffold)",
+		Short: "Analyze an installed Helm release (planned, not implemented in Gate 2)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return fmt.Errorf("analyze is not implemented in Gate 1; foundation only")
+			return fmt.Errorf("analyze is not implemented in Gate 2; use scan for local chart analysis")
 		},
 	}
 	cmd.Flags().String("release", "", "Helm release name (planned)")

@@ -8,10 +8,10 @@ import (
 
 // ScanInput contains data needed by scanner adapters.
 type ScanInput struct {
-	ChartPath      string
-	RenderedPath   string
-	Namespace      string
-	ValuesFiles    []string
+	ChartPath    string
+	RenderedPath string
+	Namespace    string
+	ValuesFiles  []string
 }
 
 // Scanner defines the interface for external security scanners.

@@ -29,7 +29,7 @@ type VerificationMethod string
 
 const (
 	VerificationStatic        VerificationMethod = "static"
-	VerificationKubernetesAPI  VerificationMethod = "kubernetes-api"
+	VerificationKubernetesAPI VerificationMethod = "kubernetes-api"
 	VerificationRuntime       VerificationMethod = "runtime"
 )
 
@@ -97,11 +97,11 @@ type Finding struct {
 
 // CheckResult captures status of an individual check.
 type CheckResult struct {
-	Name              string             `json:"name" yaml:"name"`
-	Status            CheckStatus        `json:"status" yaml:"status"`
+	Name               string             `json:"name" yaml:"name"`
+	Status             CheckStatus        `json:"status" yaml:"status"`
 	VerificationMethod VerificationMethod `json:"verificationMethod,omitempty" yaml:"verificationMethod,omitempty"`
-	Reason            string             `json:"reason,omitempty" yaml:"reason,omitempty"`
-	Error             string             `json:"error,omitempty" yaml:"error,omitempty"`
+	Reason             string             `json:"reason,omitempty" yaml:"reason,omitempty"`
+	Error              string             `json:"error,omitempty" yaml:"error,omitempty"`
 }
 
 // AnalysisTarget describes what was analyzed.

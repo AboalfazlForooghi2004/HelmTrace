@@ -6,16 +6,16 @@ import (
 
 // Observation represents a runtime observation collected from a workload.
 type Observation struct {
-	PodUID       string
-	PodName      string
-	Namespace    string
-	Container    string
-	Protocol     string
-	Port         int
-	Process      string
-	ObservedAt   string
-	Collector    string
-	Detail       string
+	PodUID     string
+	PodName    string
+	Namespace  string
+	Container  string
+	Protocol   string
+	Port       int
+	Process    string
+	ObservedAt string
+	Collector  string
+	Detail     string
 }
 
 // Target identifies the runtime collection target.

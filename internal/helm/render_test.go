@@ -131,8 +131,8 @@ func TestRenderInvalidValuesFile(t *testing.T) {
 
 func TestRenderTemplateError(t *testing.T) {
 	chart := writeChart(t, "mychart", map[string]string{
-		"Chart.yaml":            "apiVersion: v2\nname: mychart\nversion: 0.1.0\n",
-		"templates/bad.yaml":    "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Values.missing | required \"missing\" }}\n",
+		"Chart.yaml":         "apiVersion: v2\nname: mychart\nversion: 0.1.0\n",
+		"templates/bad.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Values.missing | required \"missing\" }}\n",
 	})
 	r := NewRenderer()
 	_, err := r.Render(RenderOptions{ChartPath: chart})

@@ -3,6 +3,7 @@ package analyzer
 import (
 	"context"
 
+	"github.com/helmtrace/helmtrace/internal/collector/manifest"
 	"github.com/helmtrace/helmtrace/internal/findings"
 )
 
@@ -10,7 +11,7 @@ import (
 type Input struct {
 	ChartPath string
 	Namespace string
-	// Future gates will add rendered/live resource inventories.
+	Inventory *manifest.Inventory
 }
 
 // Analyzer defines a HelmTrace-native analysis rule/check.

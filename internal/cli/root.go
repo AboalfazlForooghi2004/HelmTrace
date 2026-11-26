@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
@@ -16,7 +17,8 @@ type Options struct {
 
 // Execute runs the CLI and returns a process exit code.
 func Execute(args []string, stdout, stderr io.Writer) int {
-	cmd := NewRootCommand(Options{Version: toolVersion})
+	opts := Options{Version: toolVersion}
+	cmd := NewRootCommand(opts)
 	cmd.SetArgs(args)
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
@@ -24,6 +26,13 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 	cmd.SilenceErrors = true
 
 	if err := cmd.Execute(); err != nil {
+		var ee *exitError
+		if errors.As(err, &ee) {
+			if msg := ee.Error(); msg != "" {
+				fmt.Fprintln(stderr, msg)
+			}
+			return ee.ExitCode()
+		}
 		fmt.Fprintln(stderr, err)
 		return ExitUsage
 	}
@@ -51,7 +60,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 	root.PersistentFlags().BoolVar(&compact, "compact", false, "Use compact output")
 
 	root.AddCommand(newVersionCommand(opts.Version))
-	root.AddCommand(newScanCommand())
+	root.AddCommand(newScanCommand(opts))
 	root.AddCommand(newAnalyzeCommand())
 	root.AddCommand(newDoctorCommand(opts.Version))
 	root.AddCommand(newCompareCommand())
@@ -59,7 +68,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		cmd.PrintErrln(err)
 		cmd.PrintErrf("Run '%s --help' for usage.\n", cmd.CommandPath())
-		return err
+		return &exitError{code: ExitUsage, err: err}
 	})
 
 	return root

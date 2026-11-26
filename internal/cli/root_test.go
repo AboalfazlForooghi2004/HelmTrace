@@ -24,32 +24,34 @@ func TestExecuteDoctor(t *testing.T) {
 		t.Fatalf("expected exit %d, got %d stderr=%s", ExitSuccess, code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "not checked in Gate 1") {
-		t.Fatalf("expected gate 1 doctor output, got %q", out.String())
+		t.Fatalf("expected doctor output, got %q", out.String())
 	}
 }
 
 func TestExecuteScanValidChart(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	code := Execute([]string{"scan", "../../testdata/charts/valid", "-n", "test-ns"}, &out, &errBuf)
-	if code != ExitSuccess {
-		t.Fatalf("expected exit %d, got %d stderr=%s", ExitSuccess, code, errBuf.String())
+	if code != ExitChecksIncomplete {
+		t.Fatalf("expected exit %d, got %d stdout=%s stderr=%s", ExitChecksIncomplete, code, out.String(), errBuf.String())
 	}
 	output := out.String()
 	for _, want := range []string{
-		"Rendered chart: valid-chart (0.1.0)",
-		"Namespace: test-ns",
-		"Resources: 2",
-		"Verification: static (local render only)",
+		"HelmTrace Scan Report",
+		"Target: ../../testdata/charts/valid (ns=test-ns)",
+		"Mode: scan",
+		"Verification: static (local render only; live/runtime checks reported separately)",
+		"Result: INCOMPLETE",
+		"kubernetes-api-live-state: skipped [kubernetes-api]",
+		"runtime-observation: skipped [runtime]",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("expected output to contain %q, got %q", want, output)
 		}
 	}
-
 	errOutput := errBuf.String()
 	for _, want := range []string{
-		"warning: hooks are not rendered in Gate 2 Part 1; hook resources are not analyzed",
-		"warning: CRDs are not included in Gate 2 Part 1 render; CRD resources may be unverified",
+		"warning: hooks are not rendered in Gate 2; hook resources are not analyzed",
+		"warning: CRDs are not included in Gate 2 render; CRD resources may be unverified",
 	} {
 		if !strings.Contains(errOutput, want) {
 			t.Fatalf("expected stderr to contain %q, got %q", want, errOutput)
