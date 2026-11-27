@@ -204,6 +204,115 @@ func selectorMatches(selector, labels map[string]string) bool {
 	return true
 }
 
+// selectorMatchesSpec supports matchLabels and matchExpressions (In, NotIn, Exists, DoesNotExist).
+// Invalid selectors return ok=false so callers can avoid definitive security findings.
+func selectorMatchesSpec(selector map[string]any, labels map[string]string) (bool, bool) {
+	if len(selector) == 0 {
+		return false, true
+	}
+	ml, hasML := selector["matchLabels"]
+	exprsRaw, hasExprs := selector["matchExpressions"]
+	matchLabels := map[string]string{}
+	if hasML {
+		m, ok := ml.(map[string]any)
+		if !ok {
+			return false, false
+		}
+		matchLabels = stringMap(m)
+	} else if !hasExprs {
+		// Plain selector map (e.g. service.spec.selector) treated as matchLabels.
+		matchLabels = stringMap(selector)
+		if len(matchLabels) == 0 {
+			return false, false
+		}
+	}
+	var exprs []any
+	if hasExprs {
+		ea, ok := exprsRaw.([]any)
+		if !ok {
+			return false, false
+		}
+		exprs = ea
+	}
+	if len(matchLabels) == 0 && len(exprs) == 0 {
+		return false, true
+	}
+	for k, v := range matchLabels {
+		if labels[k] != v {
+			return false, true
+		}
+	}
+	for _, e := range exprs {
+		em, ok := e.(map[string]any)
+		if !ok {
+			return false, false
+		}
+		key := stringValue(em["key"])
+		if key == "" {
+			return false, false
+		}
+		op := stringValue(em["operator"])
+		valuesRaw, hasValues := em["values"]
+		vals := []string{}
+		if hasValues {
+			va, ok := valuesRaw.([]any)
+			if !ok {
+				return false, false
+			}
+			for _, v := range va {
+				s, ok := v.(string)
+				if !ok {
+					return false, false
+				}
+				vals = append(vals, s)
+			}
+		}
+		labelVal, exists := labels[key]
+		switch op {
+		case "In":
+			if len(vals) == 0 {
+				return false, false
+			}
+			if !exists || !containsString(vals, labelVal) {
+				return false, true
+			}
+		case "NotIn":
+			if len(vals) == 0 {
+				return false, false
+			}
+			if exists && containsString(vals, labelVal) {
+				return false, true
+			}
+		case "Exists":
+			if hasValues && len(vals) != 0 {
+				return false, false
+			}
+			if !exists {
+				return false, true
+			}
+		case "DoesNotExist":
+			if hasValues && len(vals) != 0 {
+				return false, false
+			}
+			if exists {
+				return false, true
+			}
+		default:
+			return false, false
+		}
+	}
+	return true, true
+}
+
+func containsString(vals []string, s string) bool {
+	for _, v := range vals {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
 func namespaceFor(r manifest.Resource, defaultNamespace string) string {
 	if r.Namespace != "" {
 		return r.Namespace

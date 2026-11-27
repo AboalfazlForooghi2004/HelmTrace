@@ -33,7 +33,7 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 	fmt.Fprintf(w, "HelmTrace Scan Report\n")
 	fmt.Fprintf(w, "Target: %s\n", targetString(result.Target))
 	fmt.Fprintf(w, "Mode: %s\n", valueOrDefault(result.Target.Mode, "unknown"))
-	fmt.Fprintf(w, "Verification: static (local render only; live/runtime checks reported separately)\n")
+	fmt.Fprintf(w, "Verification: static/local analysis; live/runtime checks reported by check status\n")
 	fmt.Fprintf(w, "Generated: %s\n\n", result.GeneratedAt.Format("2006-01-02T15:04:05Z07:00"))
 
 	s := result.Summarize()
@@ -162,6 +162,9 @@ func targetString(t findings.AnalysisTarget) string {
 	}
 	if t.ChartPath != "" {
 		return t.ChartPath
+	}
+	if t.Release != "" && t.Namespace != "" {
+		return "release=" + t.Release + " (ns=" + t.Namespace + ")"
 	}
 	if t.Release != "" {
 		return t.Release

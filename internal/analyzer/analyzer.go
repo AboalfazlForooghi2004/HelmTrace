@@ -9,9 +9,12 @@ import (
 
 // Input contains normalized data for analyzers.
 type Input struct {
-	ChartPath string
-	Namespace string
-	Inventory *manifest.Inventory
+	ChartPath         string
+	Namespace         string
+	Inventory         *manifest.Inventory
+	RenderedInventory *manifest.Inventory
+	LiveInventory     *manifest.Inventory
+	LiveChecks        []findings.CheckResult
 }
 
 // Analyzer defines a HelmTrace-native analysis rule/check.

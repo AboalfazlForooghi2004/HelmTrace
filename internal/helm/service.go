@@ -21,8 +21,8 @@ func (r *Renderer) RenderAndInventory(opts RenderOptions) (*RenderResult, *manif
 		return result, nil, warnings, fmt.Errorf("build inventory: %w", err)
 	}
 	warnings = append([]string{
-		"hooks are not rendered in Gate 2; hook resources are not analyzed",
-		"CRDs are not included in Gate 2 render; CRD resources may be unverified",
+		"hooks are not rendered in Gate 3; hook resources are not analyzed",
+		"CRDs are not included in Gate 3 render; CRD resources may be unverified",
 	}, warnings...)
 	return result, inv, warnings, nil
 }

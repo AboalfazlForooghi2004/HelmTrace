@@ -8,7 +8,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const toolVersion = "0.1.0-dev"
+const toolVersion = "0.2.0-dev"
 
 // Options holds CLI wiring dependencies.
 type Options struct {
@@ -61,7 +61,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 
 	root.AddCommand(newVersionCommand(opts.Version))
 	root.AddCommand(newScanCommand(opts))
-	root.AddCommand(newAnalyzeCommand())
+	root.AddCommand(newAnalyzeCommand(opts))
 	root.AddCommand(newDoctorCommand(opts.Version))
 	root.AddCommand(newCompareCommand())
 
