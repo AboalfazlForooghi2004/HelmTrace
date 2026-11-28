@@ -16,6 +16,7 @@ import (
 func newScanCommand(opts Options) *cobra.Command {
 	var namespace string
 	var enableTrivy bool
+	var enableKubescape bool
 	var trivyBinary string
 	var kubeContext string
 	var kubeconfig string
@@ -58,7 +59,7 @@ func newScanCommand(opts Options) *cobra.Command {
 			}
 
 			aInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: inv, RenderedInventory: inv}
-			fs, cs := runStaticAnalyzers(cmd.Context(), aInput)
+			fs, cs := runStaticAnalyzers(cmd.Context(), aInput, enableKubescape)
 			result.Findings = append(result.Findings, fs...)
 			result.Checks = append(result.Checks, cs...)
 
@@ -146,7 +147,8 @@ func newScanCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringArray("set", nil, "Set values on the command line")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Namespace for rendering")
 	cmd.Flags().String("fail-on", "medium", "Minimum severity that causes exit code 1 (critical, high, medium, low, info, none)")
-	cmd.Flags().BoolVar(&enableTrivy, "enable-trivy", false, "Enable Trivy image scanning (requires trivy binary)")
+	cmd.Flags().BoolVar(&enableTrivy, "enable-trivy", false, "Enable optional Trivy image scanning (requires an existing trivy binary; no install or DB download)")
+	cmd.Flags().BoolVar(&enableKubescape, "enable-kubescape", false, "Enable native Kubescape-compatible control checks (no Kubescape binary, library, or framework download)")
 	cmd.Flags().StringVar(&trivyBinary, "trivy-binary", "trivy", "Path to trivy binary")
 	cmd.Flags().Bool("live", false, "Attempt read-only live Kubernetes checks using kubeconfig")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context for live checks")

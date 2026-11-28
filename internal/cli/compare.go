@@ -17,6 +17,7 @@ import (
 func newCompareCommand(opts Options) *cobra.Command {
 	var namespace string
 	var release string
+	var enableKubescape bool
 	var kubeContext string
 	var kubeconfig string
 	cmd := &cobra.Command{
@@ -63,7 +64,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 
 			// Static analyzers on rendered chart
 			staticInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: renderedInv, RenderedInventory: renderedInv}
-			fs, cs := runStaticAnalyzers(cmd.Context(), staticInput)
+			fs, cs := runStaticAnalyzers(cmd.Context(), staticInput, enableKubescape)
 			result.Findings = append(result.Findings, fs...)
 			result.Checks = append(result.Checks, cs...)
 
@@ -165,6 +166,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 	}
 	cmd.Flags().String("fail-on", "medium", "Minimum severity that causes exit code 1 (critical, high, medium, low, info, none)")
 	cmd.Flags().StringVar(&release, "release", "", "Installed Helm release name (required)")
+	cmd.Flags().BoolVar(&enableKubescape, "enable-kubescape", false, "Enable native Kubescape-compatible control checks (no Kubescape binary, library, or framework download)")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Kubernetes namespace")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context")
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")

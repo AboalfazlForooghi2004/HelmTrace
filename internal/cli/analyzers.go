@@ -17,16 +17,30 @@ func staticAnalyzers() []analyzer.Analyzer {
 		analyzer.NewNetworkPolicyAnalyzer(),
 		analyzer.NewRBACAnalyzer(),
 		analyzer.NewImageAnalyzer(),
+		analyzer.NewPVCCoverageAnalyzer(),
 	}
 }
 
 // runStaticAnalyzers executes all static analyzers and normalizes their check
 // results. Analyzer errors are surfaced as failed required checks instead of
-// silently producing a clean result.
-func runStaticAnalyzers(ctx context.Context, input analyzer.Input) ([]findings.Finding, []findings.CheckResult) {
+// silently producing a clean result. Kubescape-compatible controls are a
+// separate opt-in engine, never an implicit external scanner call.
+func runStaticAnalyzers(ctx context.Context, input analyzer.Input, enableKubescape bool) ([]findings.Finding, []findings.CheckResult) {
 	var allFindings []findings.Finding
 	var allChecks []findings.CheckResult
-	for _, a := range staticAnalyzers() {
+	analyzers := staticAnalyzers()
+	if enableKubescape {
+		analyzers = append(analyzers, analyzer.NewKubescapeControlAnalyzer())
+	} else {
+		allChecks = append(allChecks, findings.CheckResult{
+			Name:               "kubescape-controls",
+			Status:             findings.CheckSkipped,
+			VerificationMethod: findings.VerificationStatic,
+			Required:           false,
+			Reason:             "Kubescape-compatible native controls disabled; enable with --enable-kubescape",
+		})
+	}
+	for _, a := range analyzers {
 		fs, cs, err := a.Analyze(ctx, input)
 		if err != nil {
 			allChecks = append(allChecks, findings.CheckResult{

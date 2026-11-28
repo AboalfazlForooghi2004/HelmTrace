@@ -133,7 +133,7 @@ func (a *PortConsistencyAnalyzer) Analyze(_ context.Context, input Input) ([]fin
 				}
 				findingsOut = append(findingsOut, findings.Finding{
 					RuleID: ruleID, Title: title,
-					Severity: findings.SeverityMedium, Category: findings.CategoryConfiguration, Source: "HelmTrace",
+					Severity: findings.SeverityMedium, Category: findings.CategoryMisconfig, Source: "HelmTrace",
 					VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusConfirmed,
 					EvidenceSource: evidenceSource(svc), Resource: resourceRef(svc, ""),
 					Description:    "Rendered Service port/targetPort does not match any declared container port on matched rendered workload pod templates. This is static declared-port analysis only.",
@@ -159,7 +159,7 @@ func (a *PortConsistencyAnalyzer) Analyze(_ context.Context, input Input) ([]fin
 				sort.Strings(matchRefs)
 				findingsOut = append(findingsOut, findings.Finding{
 					RuleID: "HT-PORT-003", Title: "Service targetPort resolution is ambiguous in rendered manifests",
-					Severity: findings.SeverityLow, Category: findings.CategoryConfiguration, Source: "HelmTrace",
+					Severity: findings.SeverityLow, Category: findings.CategoryMisconfig, Source: "HelmTrace",
 					VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusInferred,
 					EvidenceSource: evidenceSource(svc), Resource: resourceRef(svc, ""),
 					Description:    "Rendered Service targetPort resolves to multiple declared container ports across matched workloads or containers. Static analysis cannot determine the intended single backend port mapping.",

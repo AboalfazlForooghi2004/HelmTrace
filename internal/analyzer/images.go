@@ -69,7 +69,7 @@ func imageFinding(ruleID, title string, severity findings.Severity, r manifest.R
 		RuleID:             ruleID,
 		Title:              title,
 		Severity:           severity,
-		Category:           findings.CategorySecurity,
+		Category:           findings.CategoryMisconfig,
 		Source:             "HelmTrace",
 		VerificationMethod: findings.VerificationStatic,
 		VerificationStatus: findings.StatusConfirmed,

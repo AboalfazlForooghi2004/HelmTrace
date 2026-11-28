@@ -5,7 +5,9 @@ import (
 	"fmt"
 	goruntime "runtime"
 	"runtime/debug"
+	"strings"
 
+	"github.com/helmtrace/helmtrace/internal/analyzer"
 	"github.com/helmtrace/helmtrace/internal/collector/kubernetes"
 	"github.com/helmtrace/helmtrace/internal/security/trivy"
 	"github.com/spf13/cobra"
@@ -62,8 +64,10 @@ func newDoctorCommand(version string) *cobra.Command {
 			default:
 				fmt.Fprintf(cmd.OutOrStdout(), "Trivy DB/cache: not found (dir=%s); HelmTrace does not download DBs, so scans report a DB/cache failure unless a cache is pre-populated\n", cacheDir)
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Trivy scope: optional image vulnerability/misconfiguration scan; rendered-manifest config scan not implemented")
-			fmt.Fprintln(cmd.OutOrStdout(), "Kubescape: not integrated (no optional adapter implemented)")
+			fmt.Fprintln(cmd.OutOrStdout(), "Trivy scope: optional image vulnerability/misconfiguration scan via an existing external binary; direct Go library integration is not implemented and no binary/DB is installed automatically")
+			kubescapeIDs := analyzer.KubescapeControlIDs()
+			fmt.Fprintf(cmd.OutOrStdout(), "Kubescape: native control engine available (%d controls: %s); opt-in with --enable-kubescape\n", len(kubescapeIDs), strings.Join(kubescapeIDs, ","))
+			fmt.Fprintln(cmd.OutOrStdout(), "Kubescape scope: rendered/release manifests, or live-only Kubernetes resources in analyze when no chart/release manifest is available; no Kubescape binary, library, or framework download")
 			fmt.Fprintln(cmd.OutOrStdout(), "Runtime collectors: not integrated; runtime checks are reported as not verified")
 			return nil
 		},

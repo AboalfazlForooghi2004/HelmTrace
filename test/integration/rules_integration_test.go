@@ -18,7 +18,7 @@ func TestScanIntegration_SecuritySuite(t *testing.T) {
 	for _, want := range []string{
 		"HT-SEC-001", "HT-SEC-003", "HT-SEC-004", "HT-SEC-005", "HT-SEC-008", "HT-SEC-009",
 		"HT-SEC-010", "HT-SEC-011", "HT-IMG-001", "HT-SVC-006", "HT-RBAC-001", "HT-RBAC-004",
-		"Categories:", "Related:", "Runtime evidence: not collected", "COMPLETED WITH FINDINGS",
+		"Findings by category", "SEVERITY", "CATEGORY", "Related:", "Runtime evidence: not collected", "COMPLETED WITH FINDINGS",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("missing %q in stdout:\n%s", want, stdout)

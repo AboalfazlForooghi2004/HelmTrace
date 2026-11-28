@@ -34,8 +34,8 @@ func (r *TerminalReporter) Render(w io.Writer, result findings.AnalysisResult) e
 func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResult) error {
 	color := r.useColor(w)
 	width := wrapWidthFor(w)
-	header := paint("HelmTrace Scan Report", ansiBold, color)
-	fmt.Fprintf(w, "%s\n", header)
+
+	fmt.Fprintln(w, paint("HelmTrace Scan Report", ansiBold, color))
 	if result.ToolVersion != "" {
 		fmt.Fprintf(w, "HelmTrace: %s\n", result.ToolVersion)
 	}
@@ -53,67 +53,174 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 	}
 	fmt.Fprintf(w, "Verification: %s\n", verificationSummary(result))
 	fmt.Fprintf(w, "Runtime evidence: %s\n", runtimeEvidenceSummary(result))
-	fmt.Fprintf(w, "Generated: %s\n\n", result.GeneratedAt.Format("2006-01-02T15:04:05Z07:00"))
+	fmt.Fprintf(w, "Generated: %s\n", result.GeneratedAt.Format("2006-01-02T15:04:05Z07:00"))
 
-	s := result.Summarize()
-	fmt.Fprintf(w, "Summary: Critical=%d High=%d Medium=%d Low=%d Info=%d Findings=%d\n", s.Critical, s.High, s.Medium, s.Low, s.Info, len(result.Findings))
-	if cats := categorySummary(result.Findings); cats != "" {
-		fmt.Fprintf(w, "Categories: %s\n", cats)
-	}
-	completed, skipped, failed := result.CheckCounts()
-	notApplicable := len(result.Checks) - completed - skipped - failed
-	fmt.Fprintf(w, "Checks: completed=%d skipped=%d failed=%d not_applicable=%d total=%d\n\n", completed, skipped, failed, notApplicable, len(result.Checks))
+	writeSeveritySummary(w, result, color)
+	writeCategorySummary(w, result)
 
 	if len(result.Findings) == 0 {
-		fmt.Fprintln(w, "Findings: none")
+		fmt.Fprintln(w, "\nFindings: none")
 	} else {
-		fmt.Fprintln(w, "Findings:")
 		sorted := sortFindings(result.Findings)
-		for i, f := range sorted {
-			sev := paint(fmt.Sprintf("[%s]", f.Severity), severityColor(f.Severity), color)
-			fmt.Fprintf(w, "%d) %s %s (%s)\n", i+1, sev, sanitize(f.Title), f.RuleID)
-			if f.ID != "" {
-				fmt.Fprintf(w, "   ID: %s\n", f.ID)
-			}
-			fmt.Fprintf(w, "   Category: %s | Source: %s | Verification: %s/%s\n", f.Category, f.Source, f.VerificationMethod, f.VerificationStatus)
-			fmt.Fprintf(w, "   Resource: %s\n", formatResource(f.Resource))
-			fmt.Fprintf(w, "   EvidenceSource: %s\n", formatEvidenceSource(f.EvidenceSource))
-			if f.Description != "" {
-				writeWrapped(w, "   Description: ", sanitize(f.Description), width)
-			}
-			if f.Evidence != "" {
-				writeWrapped(w, "   Evidence: ", sanitize(f.Evidence), width)
-			}
-			if f.Recommendation != "" {
-				writeWrapped(w, "   Recommendation: ", sanitize(f.Recommendation), width)
-			}
-			if len(f.RelatedFindings) > 0 {
-				fmt.Fprintf(w, "   Related: %s\n", strings.Join(f.RelatedFindings, ", "))
-			}
-			if i != len(sorted)-1 {
-				fmt.Fprintln(w)
-			}
+		fmt.Fprintf(w, "\nFindings (%d)\n", len(sorted))
+		if !writeFindingsTable(w, sorted, width, color) {
+			writeStackedFindings(w, sorted, width, color)
 		}
+		writeFindingDetails(w, sorted, width, color)
 	}
 
-	fmt.Fprintln(w, "\nCheck Status:")
-	if len(result.Checks) == 0 {
-		fmt.Fprintln(w, "- none")
-	} else {
-		for _, c := range sortChecks(result.Checks) {
-			line := fmt.Sprintf("- %s: %s", c.Name, c.Status)
-			if c.VerificationMethod != "" {
-				line += fmt.Sprintf(" [%s]", c.VerificationMethod)
-			}
-			if c.Reason != "" {
-				line += " - " + sanitize(c.Reason)
-			}
-			if c.Error != "" {
-				line += " (error: " + sanitize(c.Error) + ")"
-			}
-			fmt.Fprintln(w, line)
+	writeCheckStatus(w, result)
+	writeResult(w, result)
+	return nil
+}
+
+type severityCount struct {
+	label string
+	count int
+}
+
+func writeSeveritySummary(w io.Writer, result findings.AnalysisResult, color bool) {
+	s := result.Summarize()
+	rows := []severityCount{
+		{"CRITICAL", s.Critical},
+		{"HIGH", s.High},
+		{"MEDIUM", s.Medium},
+		{"LOW", s.Low},
+		{"INFO", s.Info},
+	}
+	fmt.Fprintln(w, "\nSummary")
+	for _, row := range rows {
+		label := padRight(row.label, 8)
+		if color {
+			label = paint(label, severityColorForLabel(row.label), true)
+		}
+		fmt.Fprintf(w, "  %s %d\n", label, row.count)
+	}
+	fmt.Fprintf(w, "  %s %d\n", padRight("TOTAL", 8), len(result.Findings))
+}
+
+func writeCategorySummary(w io.Writer, result findings.AnalysisResult) {
+	if len(result.Findings) == 0 {
+		return
+	}
+	counts := map[findings.Category]int{}
+	for _, f := range result.Findings {
+		counts[findings.Normalize(f.Category)]++
+	}
+	keys := make([]findings.Category, 0, len(counts))
+	for c := range counts {
+		keys = append(keys, c)
+	}
+	keys = findings.SortCategories(keys)
+
+	width := len("CATEGORY")
+	for _, c := range keys {
+		if n := runeLen(c.Label()); n > width {
+			width = n
 		}
 	}
+	fmt.Fprintln(w, "\nFindings by category")
+	for _, c := range keys {
+		fmt.Fprintf(w, "  %s %d\n", padRight(c.Label(), width), counts[c])
+	}
+	if s := result.Summarize(); s.Info > 0 {
+		fmt.Fprintf(w, "  INFO findings are informational and are not counted as security vulnerabilities (%d).\n", s.Info)
+	}
+}
+
+func writeFindingsTable(w io.Writer, in []findings.Finding, width int, color bool) bool {
+	columns := []tableColumn{
+		{header: "SEVERITY", min: len("CRITICAL"), flex: false},
+		{header: "ID", min: 12, flex: true},
+		{header: "CATEGORY", min: len("VULNERABILITY"), flex: true},
+		{header: "RESOURCE", min: 16, flex: true},
+		{header: "TITLE", min: 16, flex: true},
+	}
+	rows := make([][]string, 0, len(in))
+	for _, f := range in {
+		rows = append(rows, []string{
+			severityLabel(f.Severity),
+			valueOrDefault(f.RuleID, "-"),
+			f.Category.Label(),
+			tableResource(f.Resource),
+			sanitize(f.Title),
+		})
+	}
+	style := func(col int, text string, header bool) string {
+		if !color {
+			return text
+		}
+		if header {
+			trimmed := strings.TrimRight(text, " ")
+			return paint(trimmed, ansiBold, true) + strings.Repeat(" ", len(text)-len(trimmed))
+		}
+		if col == 0 {
+			return paint(text, severityColorForLabel(strings.TrimSpace(text)), true)
+		}
+		return text
+	}
+	return renderTable(w, columns, rows, width, style)
+}
+
+// writeStackedFindings is the narrow-terminal fallback. It keeps every value
+// visible (wrapped, never truncated) when a five-column table cannot fit.
+func writeStackedFindings(w io.Writer, in []findings.Finding, width int, color bool) {
+	for _, f := range in {
+		sev := paint(severityLabel(f.Severity), severityColor(f.Severity), color)
+		fmt.Fprintf(w, "%s  %s  %s\n", sev, valueOrDefault(f.RuleID, "-"), f.Category.Label())
+		writeWrapped(w, "  Resource: ", tableResource(f.Resource), width)
+		writeWrapped(w, "  Title:    ", sanitize(f.Title), width)
+		fmt.Fprintln(w)
+	}
+}
+
+func writeFindingDetails(w io.Writer, sorted []findings.Finding, width int, color bool) {
+	fmt.Fprintln(w, "\nFinding Details")
+	for i, f := range sorted {
+		sev := paint("["+severityLabel(f.Severity)+"]", severityColor(f.Severity), color)
+		fmt.Fprintf(w, "\n%d) %s %s  %s\n", i+1, sev, valueOrDefault(f.RuleID, "unknown rule"), sanitize(f.Title))
+		if f.ID != "" {
+			fmt.Fprintf(w, "   ID:              %s\n", f.ID)
+		}
+		fmt.Fprintf(w, "   Resource:        %s\n", formatResource(f.Resource))
+		fmt.Fprintf(w, "   Namespace:       %s\n", valueOrDefault(f.Resource.Namespace, "(cluster)"))
+		fmt.Fprintf(w, "   Category:        %s\n", f.Category.Label())
+		fmt.Fprintf(w, "   Source:          %s\n", valueOrDefault(f.Source, "unknown"))
+		fmt.Fprintf(w, "   Rule:            %s\n", valueOrDefault(f.RuleID, "unknown"))
+		fmt.Fprintf(w, "   Verification:    %s / %s\n", valueOrDefault(string(f.VerificationMethod), "unknown"), valueOrDefault(string(f.VerificationStatus), "unknown"))
+		fmt.Fprintf(w, "   Confidence:      %s\n", valueOrDefault(string(f.Confidence), "unknown"))
+		fmt.Fprintf(w, "   Evidence source: %s\n", formatEvidenceSource(f.EvidenceSource))
+		writeWrapped(w, "   Description:     ", sanitize(f.Description), width)
+		writeWrapped(w, "   Evidence:        ", sanitize(f.Evidence), width)
+		writeWrapped(w, "   Recommendation:  ", sanitize(f.Recommendation), width)
+		if len(f.RelatedFindings) > 0 {
+			writeWrapped(w, "   Related:         ", strings.Join(f.RelatedFindings, ", "), width)
+		}
+	}
+}
+
+func writeCheckStatus(w io.Writer, result findings.AnalysisResult) {
+	fmt.Fprintln(w, "\nCheck Status")
+	if len(result.Checks) == 0 {
+		fmt.Fprintln(w, "- none")
+		return
+	}
+	for _, c := range sortChecks(result.Checks) {
+		line := fmt.Sprintf("- %s: %s", c.Name, c.Status)
+		if c.VerificationMethod != "" {
+			line += fmt.Sprintf(" [%s]", c.VerificationMethod)
+		}
+		if c.Reason != "" {
+			line += " - " + sanitize(c.Reason)
+		}
+		if c.Error != "" {
+			line += " (error: " + sanitize(c.Error) + ")"
+		}
+		fmt.Fprintln(w, line)
+	}
+}
+
+func writeResult(w io.Writer, result findings.AnalysisResult) {
 	if result.HasIncompleteOrFailedChecks() {
 		fmt.Fprintln(w, "\nResult: INCOMPLETE - required checks were skipped/failed or a selected check failed; this is not a clean result.")
 	} else if len(result.Findings) > 0 {
@@ -121,7 +228,6 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 	} else {
 		fmt.Fprintln(w, "\nResult: COMPLETED - no findings in completed checks")
 	}
-	return nil
 }
 
 const (
@@ -156,6 +262,14 @@ func paint(s, code string, enabled bool) string {
 	return code + s + ansiReset
 }
 
+func severityLabel(s findings.Severity) string {
+	label := strings.ToUpper(strings.TrimSpace(string(s)))
+	if label == "" {
+		return "UNKNOWN"
+	}
+	return label
+}
+
 func severityColor(s findings.Severity) string {
 	switch s {
 	case findings.SeverityCritical:
@@ -167,6 +281,23 @@ func severityColor(s findings.Severity) string {
 	case findings.SeverityLow:
 		return ansiCyan
 	case findings.SeverityInfo:
+		return ansiBlue
+	default:
+		return ""
+	}
+}
+
+func severityColorForLabel(label string) string {
+	switch strings.ToUpper(strings.TrimSpace(label)) {
+	case strings.ToUpper(string(findings.SeverityCritical)):
+		return ansiBoldRed
+	case strings.ToUpper(string(findings.SeverityHigh)):
+		return ansiRed
+	case strings.ToUpper(string(findings.SeverityMedium)):
+		return ansiYellow
+	case strings.ToUpper(string(findings.SeverityLow)):
+		return ansiCyan
+	case strings.ToUpper(string(findings.SeverityInfo)):
 		return ansiBlue
 	default:
 		return ""
@@ -210,26 +341,6 @@ func runtimeEvidenceSummary(result findings.AnalysisResult) string {
 	return "not collected"
 }
 
-func categorySummary(in []findings.Finding) string {
-	counts := map[string]int{}
-	for _, f := range in {
-		counts[string(f.Category)]++
-	}
-	if len(counts) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(counts))
-	for k := range counts {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
-	}
-	return strings.Join(parts, " ")
-}
-
 // wrapWidthFor returns a wrap width based on the terminal attached to w when
 // there is one, falling back to 100 columns for files, pipes, and buffers.
 // Extremely narrow or wide terminal sizes are clamped to keep output readable.
@@ -257,6 +368,9 @@ func wrapWidthFor(w io.Writer) int {
 }
 
 func writeWrapped(w io.Writer, prefix, value string, width int) {
+	if value == "" {
+		return
+	}
 	if width <= len(prefix)+10 {
 		fmt.Fprintf(w, "%s%s\n", prefix, value)
 		return
@@ -287,7 +401,8 @@ func (r *TerminalReporter) renderCompact(w io.Writer, result findings.AnalysisRe
 	fmt.Fprintf(w, "target=%s chart_version=%q values_files=%d set_overrides=%d findings=%d critical=%d high=%d medium=%d low=%d info=%d checks=%d completed=%d skipped=%d failed=%d not_applicable=%d\n",
 		targetString(result.Target), sanitize(result.Target.ChartVersion), len(result.Target.ValuesFiles), result.Target.SetOverrides, len(result.Findings), s.Critical, s.High, s.Medium, s.Low, s.Info, len(result.Checks), completed, skipped, failed, notApplicable)
 	for _, f := range sortFindings(result.Findings) {
-		fmt.Fprintf(w, "finding severity=%s rule=%s resource=%s verification=%s/%s title=%q\n", f.Severity, f.RuleID, formatResource(f.Resource), f.VerificationMethod, f.VerificationStatus, sanitize(f.Title))
+		fmt.Fprintf(w, "finding severity=%s rule=%s category=%s resource=%s verification=%s/%s title=%q\n",
+			f.Severity, f.RuleID, f.Category.Label(), tableResource(f.Resource), f.VerificationMethod, f.VerificationStatus, sanitize(f.Title))
 	}
 	for _, c := range sortChecks(result.Checks) {
 		fmt.Fprintf(w, "check name=%s status=%s verification=%s reason=%q\n", c.Name, c.Status, c.VerificationMethod, sanitize(c.Reason))
@@ -359,6 +474,16 @@ func targetString(t findings.AnalysisTarget) string {
 		out += " (ns=" + t.Namespace + ")"
 	}
 	return out
+}
+
+// tableResource is the compact resource identifier used in the findings table.
+// The full APIVersion/kind/namespace/name (and container) remain available in
+// the details section.
+func tableResource(r findings.ResourceRef) string {
+	kind := valueOrDefault(r.Kind, "Unknown")
+	ns := valueOrDefault(r.Namespace, "_cluster")
+	name := valueOrDefault(r.Name, "<unnamed>")
+	return kind + "/" + ns + "/" + name
 }
 
 func formatResource(r findings.ResourceRef) string {

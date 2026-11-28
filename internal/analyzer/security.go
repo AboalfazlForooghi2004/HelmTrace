@@ -138,6 +138,7 @@ func analyzeContainerSecurity(r manifest.Resource, c containerSpec, podSpec map[
 			"Neither the pod nor container securityContext sets runAsNonRoot or runAsUser. Whether the container actually runs as root depends on the image and runtime defaults.",
 			fmt.Sprintf("container=%s securityContext.runAsNonRoot missing; securityContext.runAsUser missing", c.Name),
 			"Set runAsNonRoot=true (and a non-root runAsUser where appropriate) so the kubelet rejects root execution.")
+		f.Category = findings.CategoryMisconfig
 		f.VerificationStatus = findings.StatusInferred
 		f.Confidence = findings.ConfidenceMedium
 		out = append(out, f)

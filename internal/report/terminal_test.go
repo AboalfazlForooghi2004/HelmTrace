@@ -90,6 +90,51 @@ func TestWrapWidthFallsBackForBuffers(t *testing.T) {
 	}
 }
 
+func TestRenderFullNoColorTable(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{NoColor: true})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{ChartPath: "./chart", Namespace: "prod", Mode: "scan"},
+		GeneratedAt: time.Now(),
+		Findings: []findings.Finding{{
+			RuleID: "HT-PVC-001", Title: "No chart-defined PersistentVolumeClaim found",
+			Severity: findings.SeverityInfo, Category: findings.CategoryStorage,
+			Source: "HelmTrace", VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusInferred,
+			Resource: findings.ResourceRef{Kind: "HelmChart", Name: "app"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{"SEVERITY", "ID", "CATEGORY", "RESOURCE", "TITLE", "STORAGE", "Finding Details"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %q", want, out)
+		}
+	}
+	if strings.Contains(out, "\033[") {
+		t.Fatalf("expected no ANSI escapes with --no-color, got %q", out)
+	}
+}
+
+func TestRenderCompactIncludesCategory(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{Compact: true})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target: findings.AnalysisTarget{ChartPath: "./chart", Mode: "scan"},
+		Findings: []findings.Finding{{
+			RuleID: "HT-PVC-001", Severity: findings.SeverityInfo, Category: findings.CategoryStorage,
+			Title: "No chart-defined PVC", Resource: findings.ResourceRef{Kind: "HelmChart", Name: "app"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "category=STORAGE") {
+		t.Fatalf("expected category in compact output: %q", buf.String())
+	}
+}
+
 func TestSanitizeRedactsSecret(t *testing.T) {
 	got := sanitize("password=hunter2 token=abc")
 	if strings.Contains(got, "hunter2") || strings.Contains(got, "abc") {

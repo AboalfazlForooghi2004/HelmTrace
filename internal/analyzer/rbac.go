@@ -166,7 +166,7 @@ func rbacFinding(ruleID, title string, severity findings.Severity, r manifest.Re
 		RuleID:             ruleID,
 		Title:              title,
 		Severity:           severity,
-		Category:           findings.CategorySecurity,
+		Category:           findings.CategoryRBAC,
 		Source:             "HelmTrace",
 		VerificationMethod: findings.VerificationStatic,
 		VerificationStatus: findings.StatusConfirmed,

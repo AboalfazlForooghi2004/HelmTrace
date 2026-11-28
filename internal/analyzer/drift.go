@@ -207,7 +207,7 @@ func apiGroup(apiVersion string) string {
 }
 
 func driftFinding(ruleID, title string, sev findings.Severity, r manifest.Resource, status findings.VerificationStatus, evidence, rec string) findings.Finding {
-	return findings.Finding{RuleID: ruleID, Title: title, Severity: sev, Category: findings.CategoryConfiguration, Source: "HelmTrace",
+	return findings.Finding{RuleID: ruleID, Title: title, Severity: sev, Category: findings.CategoryCompliance, Source: "HelmTrace",
 		VerificationMethod: findings.VerificationKubernetesAPI, VerificationStatus: status,
 		EvidenceSource: evidenceSource(r), Resource: resourceRef(r, ""), Description: "Observed difference between rendered manifests and live Kubernetes API state.", Evidence: evidence, Recommendation: rec, Confidence: findings.ConfidenceMedium}
 }

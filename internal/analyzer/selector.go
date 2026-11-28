@@ -46,7 +46,7 @@ func (a *SelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.F
 			}
 			findingsOut = append(findingsOut, findings.Finding{
 				RuleID: "HT-SVC-001", Title: "Service selector is empty or missing",
-				Severity: severity, Category: findings.CategoryNetwork, Source: "HelmTrace",
+				Severity: severity, Category: findings.CategoryMisconfig, Source: "HelmTrace",
 				VerificationMethod: findings.VerificationStatic, VerificationStatus: status,
 				EvidenceSource: evidenceSource(svc), Resource: resourceRef(svc, ""),
 				Description:    desc,
@@ -65,7 +65,7 @@ func (a *SelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.F
 		if len(matched) == 0 {
 			findingsOut = append(findingsOut, findings.Finding{
 				RuleID: "HT-SVC-002", Title: "Service selector does not match rendered workloads",
-				Severity: findings.SeverityMedium, Category: findings.CategoryNetwork, Source: "HelmTrace",
+				Severity: findings.SeverityMedium, Category: findings.CategoryMisconfig, Source: "HelmTrace",
 				VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusConfirmed,
 				EvidenceSource: evidenceSource(svc), Resource: resourceRef(svc, ""),
 				Description:    "Rendered Service selector does not match any rendered workload pod template labels in the same namespace.",
@@ -76,7 +76,7 @@ func (a *SelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.F
 		} else if len(matched) > 1 {
 			findingsOut = append(findingsOut, findings.Finding{
 				RuleID: "HT-SVC-003", Title: "Service selector matches multiple rendered workloads",
-				Severity: findings.SeverityMedium, Category: findings.CategoryNetwork, Source: "HelmTrace",
+				Severity: findings.SeverityMedium, Category: findings.CategoryMisconfig, Source: "HelmTrace",
 				VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusConfirmed,
 				EvidenceSource: evidenceSource(svc), Resource: resourceRef(svc, ""),
 				Description:    "Rendered Service selector matches multiple rendered workload pod templates in the same namespace. This may indicate potential unintended Service backend selection.",
@@ -113,7 +113,7 @@ func (a *SelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.F
 			}
 			findingsOut = append(findingsOut, findings.Finding{
 				RuleID: "HT-SVC-004", Title: "Service selectors overlap across rendered workloads",
-				Severity: findings.SeverityLow, Category: findings.CategoryNetwork, Source: "HelmTrace",
+				Severity: findings.SeverityLow, Category: findings.CategoryMisconfig, Source: "HelmTrace",
 				VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusInferred,
 				EvidenceSource: evidenceSource(aSvc), Resource: resourceRef(aSvc, ""),
 				Description:    "Two rendered Services in the same namespace have overlapping selectors that match the same rendered workload pod templates. This may indicate selector overlap or potential unintended Service backend selection. Static manifest analysis only.",

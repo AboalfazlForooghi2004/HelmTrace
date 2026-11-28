@@ -13,17 +13,6 @@ const (
 	SeverityInfo     Severity = "Info"
 )
 
-// Category represents finding category.
-type Category string
-
-const (
-	CategorySecurity      Category = "Security"
-	CategoryNetwork       Category = "Network"
-	CategoryRuntime       Category = "Runtime"
-	CategoryConfiguration Category = "Configuration"
-	CategoryReliability   Category = "Reliability"
-)
-
 // VerificationMethod identifies how a finding was verified.
 type VerificationMethod string
 
