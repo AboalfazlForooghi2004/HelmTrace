@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/helmtrace/helmtrace/internal/collector/manifest"
@@ -53,9 +54,114 @@ func TestSecurityAnalyzer_Negative(t *testing.T) {
 	}
 }
 
+func TestSecurityAnalyzer_PodRunAsNonRootFalseContainerTrue(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{
+		"securityContext": map[string]any{"runAsNonRoot": false},
+		"containers":      []any{map[string]any{"name": "app", "image": "nginx", "securityContext": map[string]any{"runAsNonRoot": true}}},
+	})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-002") {
+		t.Fatalf("container override should prevent HT-SEC-002: %+v", fnds)
+	}
+}
+
+func TestSecurityAnalyzer_PodRunAsNonRootTrueContainerUnset(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{
+		"securityContext": map[string]any{"runAsNonRoot": true},
+		"containers":      []any{map[string]any{"name": "app", "image": "nginx"}},
+	})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-002") {
+		t.Fatalf("pod-level true should not trigger HT-SEC-002: %+v", fnds)
+	}
+}
+
+func TestSecurityAnalyzer_ContainerPrivilegedOverridesPod(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{
+		"containers": []any{map[string]any{"name": "app", "image": "nginx", "securityContext": map[string]any{"privileged": true}}},
+	})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if !hasRule(fnds, "HT-SEC-001") {
+		t.Fatalf("expected HT-SEC-001: %+v", fnds)
+	}
+}
+
+func TestSecurityAnalyzer_MissingValuesNotReportedAsExplicitFalse(t *testing.T) {
+	r := deployWithSC("dep", "ns", map[string]any{})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-002") || hasRule(fnds, "HT-SEC-004") {
+		t.Fatalf("missing values must not be reported as explicit insecure: %+v", fnds)
+	}
+}
+
 func deployWithSC(name, ns string, sc map[string]any) manifest.Resource {
-	return deployWithPodSpec(name, ns, map[string]any{"containers": []any{map[string]any{"name": "app", "image": "nginx", "securityContext": sc}}})
+	return deployWithPodSpec(name, ns, map[string]any{"containers": []any{map[string]any{
+		"name":            "app",
+		"image":           "nginx",
+		"securityContext": sc,
+		"resources": map[string]any{
+			"requests": map[string]any{"cpu": "100m", "memory": "64Mi"},
+			"limits":   map[string]any{"cpu": "200m", "memory": "128Mi"},
+		},
+	}}})
 }
 func deployWithPodSpec(name, ns string, podSpec map[string]any) manifest.Resource {
 	return manifest.Resource{APIVersion: "apps/v1", Kind: "Deployment", Namespace: ns, Name: name, Source: manifest.SourceRef{TemplatePath: "templates/deploy.yaml"}, Raw: map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ns}, "spec": map[string]any{"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": name}}, "spec": podSpec}}}}
+}
+
+func TestSecurityAnalyzer_EmbeddedCredentialRedacted(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{"containers": []any{map[string]any{
+		"name": "app", "image": "nginx",
+		"env":       []any{map[string]any{"name": "DB_PASSWORD", "value": "hunter2"}},
+		"resources": map[string]any{"limits": map[string]any{"cpu": "100m"}},
+	}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	f := findRule(fnds, "HT-SEC-010")
+	if f == nil {
+		t.Fatalf("expected HT-SEC-010, got %+v", fnds)
+	}
+	if strings.Contains(f.Evidence, "hunter2") || strings.Contains(f.Description, "hunter2") {
+		t.Fatalf("credential value leaked: %+v", f)
+	}
+}
+
+func TestSecurityAnalyzer_NonCredentialEnvNotReported(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{"containers": []any{map[string]any{
+		"name": "app", "image": "nginx",
+		"env":       []any{map[string]any{"name": "LOG_LEVEL", "value": "debug"}},
+		"resources": map[string]any{"limits": map[string]any{"cpu": "100m"}},
+	}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-010") {
+		t.Fatalf("unexpected HT-SEC-010: %+v", fnds)
+	}
+}
+
+func TestSecurityAnalyzer_MissingResourceLimits(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{"containers": []any{map[string]any{"name": "app", "image": "nginx"}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	f := findRule(fnds, "HT-SEC-011")
+	if f == nil || f.Severity != findings.SeverityLow || f.Category != findings.CategoryReliability {
+		t.Fatalf("expected low reliability HT-SEC-011, got %+v", f)
+	}
+}
+
+func TestSecurityAnalyzer_RunAsNonRootMissingIsLow(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{"containers": []any{map[string]any{"name": "app", "image": "nginx"}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	f := findRule(fnds, "HT-SEC-012")
+	if f == nil || f.Severity != findings.SeverityLow || f.VerificationStatus != findings.StatusInferred {
+		t.Fatalf("expected inferred low HT-SEC-012, got %+v", f)
+	}
+}
+
+func TestSecurityAnalyzer_PodRunAsNonRootSuppressesMissing(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{
+		"securityContext": map[string]any{"runAsNonRoot": true},
+		"containers":      []any{map[string]any{"name": "app", "image": "nginx"}},
+	})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-012") {
+		t.Fatalf("unexpected HT-SEC-012: %+v", fnds)
+	}
 }

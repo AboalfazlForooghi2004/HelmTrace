@@ -35,15 +35,15 @@ func TestExecuteDoctor(t *testing.T) {
 func TestExecuteScanValidChart(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	code := Execute([]string{"scan", "../../testdata/charts/valid", "-n", "test-ns"}, &out, &errBuf)
-	if code != ExitChecksIncomplete {
-		t.Fatalf("expected exit %d, got %d stdout=%s stderr=%s", ExitChecksIncomplete, code, out.String(), errBuf.String())
+	if code != ExitSuccess {
+		t.Fatalf("expected exit %d, got %d stdout=%s stderr=%s", ExitSuccess, code, out.String(), errBuf.String())
 	}
 	output := out.String()
 	for _, want := range []string{
 		"HelmTrace Scan Report",
 		"Target: ../../testdata/charts/valid (ns=test-ns)",
 		"Mode: scan",
-		"Result: INCOMPLETE",
+		"Result: COMPLETED",
 		"kubernetes-api-live-state: skipped [kubernetes-api]",
 		"runtime-observation: skipped [runtime]",
 		"trivy: skipped [static]",
@@ -54,8 +54,8 @@ func TestExecuteScanValidChart(t *testing.T) {
 	}
 	errOutput := errBuf.String()
 	for _, want := range []string{
-		"warning: hooks are not rendered in Gate 3; hook resources are not analyzed",
-		"warning: CRDs are not included in Gate 3 render; CRD resources may be unverified",
+		"warning: hooks are not rendered in local scan; hook resources are not analyzed",
+		"warning: CRDs are not included in local render; CRD resources may be unverified",
 	} {
 		if !strings.Contains(errOutput, want) {
 			t.Fatalf("expected stderr to contain %q, got %q", want, errOutput)
@@ -68,5 +68,24 @@ func TestExecuteUnknownCommand(t *testing.T) {
 	code := Execute([]string{"nope"}, &out, &errBuf)
 	if code != ExitUsage {
 		t.Fatalf("expected exit %d, got %d", ExitUsage, code)
+	}
+}
+
+func TestExecuteScanInvalidFailOn(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := Execute([]string{"scan", "../../testdata/charts/valid", "--fail-on", "bogus"}, &out, &errBuf)
+	if code != ExitUsage {
+		t.Fatalf("expected exit %d, got %d stdout=%s stderr=%s", ExitUsage, code, out.String(), errBuf.String())
+	}
+}
+
+func TestExecuteScanFailOnNone(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := Execute([]string{"scan", "../../testdata/charts/gate2", "--fail-on", "none"}, &out, &errBuf)
+	if code != ExitSuccess {
+		t.Fatalf("expected exit %d with fail-on none, got %d stdout=%s stderr=%s", ExitSuccess, code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Result: COMPLETED WITH FINDINGS") {
+		t.Fatalf("expected findings report, got %q", out.String())
 	}
 }

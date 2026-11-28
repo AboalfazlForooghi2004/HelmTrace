@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
+	"github.com/helmtrace/helmtrace/internal/findings"
 	"github.com/spf13/cobra"
 )
 
@@ -39,6 +41,23 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 	return ExitSuccess
 }
 
+func shouldPromoteAnalyzerCheck(c findings.CheckResult) bool {
+	if c.Status == findings.CheckFailed {
+		return true
+	}
+	if c.Status != findings.CheckSkipped {
+		return false
+	}
+	name := c.Name
+	for _, prefix := range []string{"release-live-", "chart-release-"} {
+		name = strings.TrimPrefix(name, prefix)
+	}
+	if name == "drift-analysis" || strings.HasPrefix(name, "drift-kind-") {
+		return false
+	}
+	return true
+}
+
 // NewRootCommand builds the root cobra command.
 func NewRootCommand(opts Options) *cobra.Command {
 	if opts.Version == "" {
@@ -63,7 +82,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 	root.AddCommand(newScanCommand(opts))
 	root.AddCommand(newAnalyzeCommand(opts))
 	root.AddCommand(newDoctorCommand(opts.Version))
-	root.AddCommand(newCompareCommand())
+	root.AddCommand(newCompareCommand(opts))
 
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		cmd.PrintErrln(err)

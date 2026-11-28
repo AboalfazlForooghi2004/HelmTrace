@@ -79,6 +79,7 @@ type EvidenceSource struct {
 
 // Finding is the canonical finding model.
 type Finding struct {
+	ID                 string             `json:"id,omitempty" yaml:"id,omitempty"`
 	RuleID             string             `json:"ruleId" yaml:"ruleId"`
 	Title              string             `json:"title" yaml:"title"`
 	Severity           Severity           `json:"severity" yaml:"severity"`
@@ -100,16 +101,22 @@ type CheckResult struct {
 	Name               string             `json:"name" yaml:"name"`
 	Status             CheckStatus        `json:"status" yaml:"status"`
 	VerificationMethod VerificationMethod `json:"verificationMethod,omitempty" yaml:"verificationMethod,omitempty"`
+	Required           bool               `json:"required,omitempty" yaml:"required,omitempty"`
 	Reason             string             `json:"reason,omitempty" yaml:"reason,omitempty"`
 	Error              string             `json:"error,omitempty" yaml:"error,omitempty"`
 }
 
-// AnalysisTarget describes what was analyzed.
+// AnalysisTarget describes what was analyzed and the effective configuration
+// used for it. Values file paths are reported; --set override contents are not,
+// because they can contain secrets. SetOverrides is only a count.
 type AnalysisTarget struct {
-	ChartPath string `json:"chartPath,omitempty" yaml:"chartPath,omitempty"`
-	Release   string `json:"release,omitempty" yaml:"release,omitempty"`
-	Namespace string `json:"namespace,omitempty" yaml:"namespace,omitempty"`
-	Mode      string `json:"mode,omitempty" yaml:"mode,omitempty"`
+	ChartPath    string   `json:"chartPath,omitempty" yaml:"chartPath,omitempty"`
+	ChartVersion string   `json:"chartVersion,omitempty" yaml:"chartVersion,omitempty"`
+	Release      string   `json:"release,omitempty" yaml:"release,omitempty"`
+	Namespace    string   `json:"namespace,omitempty" yaml:"namespace,omitempty"`
+	Mode         string   `json:"mode,omitempty" yaml:"mode,omitempty"`
+	ValuesFiles  []string `json:"valuesFiles,omitempty" yaml:"valuesFiles,omitempty"`
+	SetOverrides int      `json:"setOverrides,omitempty" yaml:"setOverrides,omitempty"`
 }
 
 // AnalysisResult is the canonical analysis envelope.
@@ -121,10 +128,30 @@ type AnalysisResult struct {
 	Checks      []CheckResult  `json:"checks,omitempty" yaml:"checks,omitempty"`
 }
 
-// HasIncompleteChecks reports whether any selected check was skipped or failed.
+// HasIncompleteChecks reports whether any required check was skipped or failed.
 func (r AnalysisResult) HasIncompleteChecks() bool {
 	for _, c := range r.Checks {
+		if !c.Required {
+			continue
+		}
 		if c.Status == CheckSkipped || c.Status == CheckFailed {
+			return true
+		}
+	}
+	return false
+}
+
+// HasIncompleteOrFailedChecks reports whether any required check is incomplete
+// or any selected check failed. This matches exit-code semantics where failed
+// selected checks cannot be reported as clean/completed.
+func (r AnalysisResult) HasIncompleteOrFailedChecks() bool {
+	return r.HasIncompleteChecks() || r.HasFailedChecks()
+}
+
+// HasFailedChecks reports whether any check failed.
+func (r AnalysisResult) HasFailedChecks() bool {
+	for _, c := range r.Checks {
+		if c.Status == CheckFailed {
 			return true
 		}
 	}
@@ -133,6 +160,9 @@ func (r AnalysisResult) HasIncompleteChecks() bool {
 
 // HasFindingsAtOrAbove reports whether any finding is at or above the threshold.
 func (r AnalysisResult) HasFindingsAtOrAbove(threshold Severity) bool {
+	if threshold == "" {
+		return false
+	}
 	for _, f := range r.Findings {
 		if severityRank(f.Severity) >= severityRank(threshold) {
 			return true

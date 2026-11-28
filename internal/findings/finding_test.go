@@ -3,13 +3,17 @@ package findings
 import "testing"
 
 func TestHasIncompleteChecks(t *testing.T) {
-	r := AnalysisResult{Checks: []CheckResult{{Name: "a", Status: CheckCompleted}, {Name: "b", Status: CheckSkipped}}}
+	r := AnalysisResult{Checks: []CheckResult{{Name: "a", Status: CheckCompleted, Required: true}, {Name: "b", Status: CheckSkipped, Required: true}}}
 	if !r.HasIncompleteChecks() {
 		t.Fatalf("expected incomplete checks")
 	}
 	r.Checks[1].Status = CheckCompleted
 	if r.HasIncompleteChecks() {
 		t.Fatalf("expected no incomplete checks")
+	}
+	r.Checks = append(r.Checks, CheckResult{Name: "opt", Status: CheckSkipped, Required: false})
+	if r.HasIncompleteChecks() {
+		t.Fatalf("optional skipped should not count as incomplete")
 	}
 }
 

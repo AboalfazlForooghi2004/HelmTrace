@@ -28,6 +28,11 @@ func newScanCommand(opts Options) *cobra.Command {
 			setValues, _ := cmd.Flags().GetStringArray("set")
 			noColor, _ := cmd.Flags().GetBool("no-color")
 			compact, _ := cmd.Flags().GetBool("compact")
+			failOn, _ := cmd.Flags().GetString("fail-on")
+			threshold, perr := ParseFailOn(failOn)
+			if perr != nil {
+				return &exitError{code: ExitUsage, err: perr}
+			}
 
 			result := findings.AnalysisResult{
 				ToolVersion: opts.Version,
@@ -41,41 +46,38 @@ func newScanCommand(opts Options) *cobra.Command {
 				return &exitError{code: ExitOperational, err: err}
 			}
 			result.Target.Namespace = renderRes.Namespace
+			result.Target.ChartVersion = renderRes.ChartVersion
+			result.Target.ValuesFiles = valuesFiles
+			result.Target.SetOverrides = len(setValues)
 
-			result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-render", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: fmt.Sprintf("rendered chart %s (%s) with %d resources", renderRes.ChartName, renderRes.ChartVersion, len(inv.Resources))})
-			result.Checks = append(result.Checks, findings.CheckResult{Name: "hooks-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "hooks are not rendered in Gate 3; hook resources are not analyzed"})
-			result.Checks = append(result.Checks, findings.CheckResult{Name: "crds-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "CRDs are not included in Gate 3 render; CRD resources may be unverified"})
+			result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-render", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Required: true, Reason: fmt.Sprintf("rendered chart %s (%s) with %d resources", renderRes.ChartName, renderRes.ChartVersion, len(inv.Resources))})
+			result.Checks = append(result.Checks, findings.CheckResult{Name: "hooks-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "hooks are not rendered in local scan; hook resources are not analyzed"})
+			result.Checks = append(result.Checks, findings.CheckResult{Name: "crds-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "CRDs are not included in local render; CRD resources may be unverified"})
 			for _, w := range warnings {
 				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
 			}
 
-			analyzers := []analyzer.Analyzer{analyzer.NewCoreSecurityAnalyzer(), analyzer.NewSelectorAnalyzer(), analyzer.NewPortConsistencyAnalyzer()}
 			aInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: inv, RenderedInventory: inv}
-			for _, a := range analyzers {
-				fs, cs, aerr := a.Analyze(cmd.Context(), aInput)
-				if aerr != nil {
-					result.Checks = append(result.Checks, findings.CheckResult{Name: a.Name(), Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic, Reason: "analyzer error", Error: aerr.Error()})
-					continue
-				}
-				result.Findings = append(result.Findings, fs...)
-				result.Checks = append(result.Checks, cs...)
-			}
+			fs, cs := runStaticAnalyzers(cmd.Context(), aInput)
+			result.Findings = append(result.Findings, fs...)
+			result.Checks = append(result.Checks, cs...)
 
-			// Optional Trivy image scanning (Gate 3). Never silently downloads DB.
+			// Optional Trivy image scanning. Never silently downloads DB.
 			if enableTrivy {
 				adapter := trivy.NewAdapter(trivyBinary)
 				images := analyzer.CollectImages(inv)
 				if len(images) == 0 {
-					result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckNotApplicable, VerificationMethod: findings.VerificationStatic, Reason: "no container images found for scanning"})
+					result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckNotApplicable, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "no container images found for scanning"})
 				} else {
 					for _, img := range images {
 						fs, check := adapter.ScanImage(cmd.Context(), img)
+						check.Required = true // user enabled this integration
 						result.Checks = append(result.Checks, check)
 						result.Findings = append(result.Findings, fs...)
 					}
 				}
 			} else {
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "trivy scanning disabled; enable with --enable-trivy"})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "trivy scanning disabled; enable with --enable-trivy"})
 			}
 
 			// Optional live K8s checks in scan mode: if kube context/config provided, attempt read-only live checks.
@@ -84,21 +86,33 @@ func newScanCommand(opts Options) *cobra.Command {
 			if liveAttempted || live {
 				client, _, kerr := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
 				if kerr != nil {
-					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "kubernetes client unavailable; live checks not verified", Error: kerr.Error()})
+					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified", Error: kerr.Error()})
 				} else {
 					col := kubernetes.NewCollector(client)
 					liveRes, cerr := col.Collect(cmd.Context(), kubernetes.Options{Namespace: renderRes.Namespace})
 					if cerr != nil {
-						result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-collect", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "live collection failed", Error: cerr.Error()})
+						result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-collect", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "live collection failed", Error: cerr.Error()})
 					} else {
+						for i := range liveRes.Checks {
+							liveRes.Checks[i].Required = true
+						}
 						result.Checks = append(result.Checks, liveRes.Checks...)
 						aInput.RenderedInventory = inv
 						aInput.LiveInventory = liveRes.Inventory
 						aInput.LiveChecks = liveRes.Checks
-						for _, a := range []analyzer.Analyzer{analyzer.NewDriftAnalyzer(), analyzer.NewLiveSelectorAnalyzer()} {
+						// Scan does not establish release ownership, so a live-only
+						// resource cannot be attributed to this chart. Run only the
+						// ownership-aware live selector analysis.
+						result.Checks = append(result.Checks, findings.CheckResult{Name: "drift-analysis", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "scan mode does not establish release ownership; drift comparison not performed (use analyze --release)"})
+						for _, a := range []analyzer.Analyzer{analyzer.NewLiveSelectorAnalyzer()} {
 							fs, cs, aerr := a.Analyze(cmd.Context(), aInput)
+							for i := range cs {
+								if shouldPromoteAnalyzerCheck(cs[i]) {
+									cs[i].Required = true
+								}
+							}
 							if aerr != nil {
-								result.Checks = append(result.Checks, findings.CheckResult{Name: a.Name(), Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "analyzer error", Error: aerr.Error()})
+								result.Checks = append(result.Checks, findings.CheckResult{Name: a.Name(), Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "analyzer error", Error: aerr.Error()})
 								continue
 							}
 							result.Findings = append(result.Findings, fs...)
@@ -108,20 +122,20 @@ func newScanCommand(opts Options) *cobra.Command {
 				}
 			} else {
 				result.Checks = append(result.Checks,
-					findings.CheckResult{Name: "kubernetes-api-live-state", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "live Kubernetes API verification not performed in static scan"},
-					findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Reason: "runtime evidence not collected in Gate 3 static scan"},
+					findings.CheckResult{Name: "kubernetes-api-live-state", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "live Kubernetes API verification not performed in static scan"},
+					findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected in static scan"},
 				)
 			}
 			if liveAttempted || live {
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Reason: "runtime evidence not collected in Gate 3"})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected; runtime collector not integrated"})
 			}
 
-			result.Findings = findings.Deduplicate(result.Findings)
+			result.Findings = normalizeFindings(result.Findings)
 			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
 				return &exitError{code: ExitOperational, err: fmt.Errorf("render report: %w", err)}
 			}
-			code := ExitCodeForResult(result, findings.SeverityMedium)
+			code := ExitCodeForResult(result, threshold)
 			if code != ExitSuccess {
 				return &exitError{code: code, err: errExitCode}
 			}
@@ -131,6 +145,7 @@ func newScanCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringArrayP("values", "f", nil, "Specify values files")
 	cmd.Flags().StringArray("set", nil, "Set values on the command line")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Namespace for rendering")
+	cmd.Flags().String("fail-on", "medium", "Minimum severity that causes exit code 1 (critical, high, medium, low, info, none)")
 	cmd.Flags().BoolVar(&enableTrivy, "enable-trivy", false, "Enable Trivy image scanning (requires trivy binary)")
 	cmd.Flags().StringVar(&trivyBinary, "trivy-binary", "trivy", "Path to trivy binary")
 	cmd.Flags().Bool("live", false, "Attempt read-only live Kubernetes checks using kubeconfig")

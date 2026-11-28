@@ -11,10 +11,14 @@ import (
 type Input struct {
 	ChartPath         string
 	Namespace         string
+	ReleaseName       string
 	Inventory         *manifest.Inventory
 	RenderedInventory *manifest.Inventory
 	LiveInventory     *manifest.Inventory
-	LiveChecks        []findings.CheckResult
+	// LiveAllResources contains namespace-wide live resources collected before release filtering.
+	// Release-scoped analyzers must use ownership metadata, not name prefixes, when selecting release resources.
+	LiveAllResources []manifest.Resource
+	LiveChecks       []findings.CheckResult
 }
 
 // Analyzer defines a HelmTrace-native analysis rule/check.

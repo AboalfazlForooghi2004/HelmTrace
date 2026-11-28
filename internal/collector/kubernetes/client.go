@@ -38,3 +38,24 @@ func NewClient(cfg ClientConfig) (kubernetes.Interface, *rest.Config, error) {
 	}
 	return client, restCfg, nil
 }
+
+// CurrentContext returns the kubeconfig context that would be used for the
+// given configuration, without contacting the cluster.
+func CurrentContext(cfg ClientConfig) (string, error) {
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	if cfg.Kubeconfig != "" {
+		loadingRules.ExplicitPath = cfg.Kubeconfig
+	}
+	overrides := &clientcmd.ConfigOverrides{}
+	if cfg.KubeContext != "" {
+		overrides.CurrentContext = cfg.KubeContext
+	}
+	raw, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides).RawConfig()
+	if err != nil {
+		return "", fmt.Errorf("load kubeconfig: %w", err)
+	}
+	if raw.CurrentContext == "" {
+		return "", fmt.Errorf("no current context configured")
+	}
+	return raw.CurrentContext, nil
+}

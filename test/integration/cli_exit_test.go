@@ -14,7 +14,7 @@ func TestCLIExitCodes(t *testing.T) {
 	}
 	out.Reset()
 	err.Reset()
-	if code := cli.Execute([]string{"scan", "../../testdata/charts/valid"}, &out, &err); code != cli.ExitChecksIncomplete {
-		t.Fatalf("expected incomplete exit for static scan with skipped checks, got %d stdout=%s stderr=%s", code, out.String(), err.String())
+	if code := cli.Execute([]string{"scan", "../../testdata/charts/valid"}, &out, &err); code != cli.ExitSuccess {
+		t.Fatalf("expected success for static-only scan, got %d stdout=%s stderr=%s", code, out.String(), err.String())
 	}
 }

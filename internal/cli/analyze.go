@@ -27,14 +27,20 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 			compact, _ := cmd.Flags().GetBool("compact")
 			valuesFiles, _ := cmd.Flags().GetStringArray("values")
 			setValues, _ := cmd.Flags().GetStringArray("set")
+			failOn, _ := cmd.Flags().GetString("fail-on")
+			threshold, perr := ParseFailOn(failOn)
+			if perr != nil {
+				return &exitError{code: ExitUsage, err: perr}
+			}
 
 			result := findings.AnalysisResult{ToolVersion: opts.Version, Target: findings.AnalysisTarget{Namespace: namespace, Mode: "analyze", Release: release}, GeneratedAt: time.Now().UTC()}
-			if len(args) > 0 {
+			chartProvided := len(args) > 0
+			if chartProvided {
 				result.Target.ChartPath = args[0]
 			}
 
 			var renderedInv *manifest.Inventory
-			if len(args) > 0 {
+			if chartProvided {
 				r := helm.NewRenderer()
 				renderRes, inv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: args[0], Namespace: namespace, ValuesFiles: valuesFiles, SetValues: setValues})
 				if err != nil {
@@ -42,26 +48,22 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 				}
 				renderedInv = inv
 				result.Target.Namespace = renderRes.Namespace
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-render", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: fmt.Sprintf("rendered chart %s (%s) with %d resources", renderRes.ChartName, renderRes.ChartVersion, len(inv.Resources))})
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "hooks-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "hooks are not rendered in Gate 3; hook resources are not analyzed"})
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "crds-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "CRDs are not included in Gate 3 render; CRD resources may be unverified"})
+				result.Target.ChartVersion = renderRes.ChartVersion
+				result.Target.ValuesFiles = valuesFiles
+				result.Target.SetOverrides = len(setValues)
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-render", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Required: true, Reason: fmt.Sprintf("rendered chart %s (%s) with %d resources", renderRes.ChartName, renderRes.ChartVersion, len(inv.Resources))})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "hooks-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "hooks are not rendered in local render; hook resources are not analyzed"})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "crds-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "CRDs are not included in local render; CRD resources may be unverified"})
 				for _, w := range warnings {
 					fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
 				}
 				// Run static analyzers on rendered inventory
-				staticAnalyzers := []analyzer.Analyzer{analyzer.NewCoreSecurityAnalyzer(), analyzer.NewSelectorAnalyzer(), analyzer.NewPortConsistencyAnalyzer()}
 				aInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: inv, RenderedInventory: inv}
-				for _, a := range staticAnalyzers {
-					fs, cs, aerr := a.Analyze(cmd.Context(), aInput)
-					if aerr != nil {
-						result.Checks = append(result.Checks, findings.CheckResult{Name: a.Name(), Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic, Reason: "analyzer error", Error: aerr.Error()})
-						continue
-					}
-					result.Findings = append(result.Findings, fs...)
-					result.Checks = append(result.Checks, cs...)
-				}
+				fs, cs := runStaticAnalyzers(cmd.Context(), aInput)
+				result.Findings = append(result.Findings, fs...)
+				result.Checks = append(result.Checks, cs...)
 			} else {
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-render", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "no chart path provided; static render checks not performed"})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-render", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "no chart path provided; static render checks not performed"})
 			}
 
 			// Release resolution
@@ -69,37 +71,74 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 				rr := kubernetes.NewReleaseResolver()
 				rel, err := rr.Resolve(cmd.Context(), release, namespace, kubeContext, kubeconfig)
 				if err != nil {
-					result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-release", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "failed to resolve installed release", Error: err.Error()})
+					result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-release", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "failed to resolve installed release", Error: err.Error()})
 				} else {
-					result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-release", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI, Reason: fmt.Sprintf("resolved release %s in %s", rel.Name, rel.Namespace)})
+					result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-release", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: fmt.Sprintf("resolved release %s in %s", rel.Name, rel.Namespace)})
+					if result.Target.ChartVersion == "" {
+						result.Target.ChartVersion = rel.Version
+					}
 					if renderedInv == nil {
-						inv, _, invErr := kubernetes.ManifestToInventory("", rel.Namespace, rel.Manifest)
+						inv, invWarnings, invErr := kubernetes.ManifestToInventory("", rel.Namespace, rel.Manifest)
 						if invErr != nil {
-							result.Checks = append(result.Checks, findings.CheckResult{Name: "release-manifest", Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic, Reason: "failed to parse release manifest", Error: invErr.Error()})
+							result.Checks = append(result.Checks, findings.CheckResult{Name: "release-manifest", Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic, Required: true, Reason: "failed to parse release manifest", Error: invErr.Error()})
 						} else {
 							renderedInv = inv
-							result.Checks = append(result.Checks, findings.CheckResult{Name: "release-manifest", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: fmt.Sprintf("parsed %d resources from release manifest", len(inv.Resources))})
+							for _, w := range invWarnings {
+								fmt.Fprintf(cmd.ErrOrStderr(), "warning: release manifest: %s\n", w)
+							}
+							result.Checks = append(result.Checks, findings.CheckResult{Name: "release-manifest", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Required: true, Reason: fmt.Sprintf("parsed %d resources from release manifest", len(inv.Resources))})
 						}
 					}
 				}
 			}
 
-			// Live K8s collection
+			// When analyzing a release without a local chart, run the static
+			// HelmTrace analyzers against the release manifest. Without this the
+			// primary `analyze --release` workflow would skip security, selector,
+			// port, NetworkPolicy, RBAC, and image checks entirely.
+			if !chartProvided && renderedInv != nil {
+				aInput := analyzer.Input{Namespace: result.Target.Namespace, ReleaseName: release, Inventory: renderedInv, RenderedInventory: renderedInv}
+				fs, cs := runStaticAnalyzers(cmd.Context(), aInput)
+				result.Findings = append(result.Findings, fs...)
+				result.Checks = append(result.Checks, cs...)
+			}
+
+			// Live K8s collection is required for analyze mode.
 			client, _, err := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
 			if err != nil {
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "kubernetes client unavailable; live checks not verified", Error: err.Error()})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified", Error: err.Error()})
 			} else {
 				col := kubernetes.NewCollector(client)
-				liveRes, colErr := col.Collect(cmd.Context(), kubernetes.Options{Namespace: namespace})
+				allLive, colErr := col.CollectAll(cmd.Context(), namespace)
 				if colErr != nil {
-					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-collect", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "live collection failed", Error: colErr.Error()})
+					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-collect", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "live collection failed", Error: colErr.Error()})
 				} else {
-					result.Checks = append(result.Checks, liveRes.Checks...)
-					aInput := analyzer.Input{Namespace: namespace, Inventory: renderedInv, RenderedInventory: renderedInv, LiveInventory: liveRes.Inventory, LiveChecks: liveRes.Checks}
-					for _, a := range []analyzer.Analyzer{analyzer.NewDriftAnalyzer(), analyzer.NewLiveSelectorAnalyzer()} {
+					for i := range allLive.Checks {
+						allLive.Checks[i].Required = true
+					}
+					result.Checks = append(result.Checks, allLive.Checks...)
+					liveResources := allLive.AllResources
+					if release != "" {
+						releaseLive, _, _ := kubernetes.ClassifyReleaseOwnership(allLive.AllResources, release)
+						liveResources = releaseLive
+					}
+					liveInv := &manifest.Inventory{Namespace: namespace, Resources: liveResources}
+					aInput := analyzer.Input{Namespace: namespace, ReleaseName: release, Inventory: renderedInv, RenderedInventory: renderedInv, LiveInventory: liveInv, LiveAllResources: allLive.AllResources, LiveChecks: allLive.Checks}
+					liveAnalyzers := []analyzer.Analyzer{analyzer.NewLiveSelectorAnalyzer()}
+					if release != "" {
+						liveAnalyzers = append([]analyzer.Analyzer{analyzer.NewDriftAnalyzer()}, liveAnalyzers...)
+					} else {
+						result.Checks = append(result.Checks, findings.CheckResult{Name: "drift-analysis", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "release name not provided; release ownership is unknown so drift comparison was not performed"})
+					}
+					for _, a := range liveAnalyzers {
 						fs, cs, aerr := a.Analyze(cmd.Context(), aInput)
+						for i := range cs {
+							if shouldPromoteAnalyzerCheck(cs[i]) {
+								cs[i].Required = true
+							}
+						}
 						if aerr != nil {
-							result.Checks = append(result.Checks, findings.CheckResult{Name: a.Name(), Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "analyzer error", Error: aerr.Error()})
+							result.Checks = append(result.Checks, findings.CheckResult{Name: a.Name(), Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "analyzer error", Error: aerr.Error()})
 							continue
 						}
 						result.Findings = append(result.Findings, fs...)
@@ -108,20 +147,20 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 				}
 			}
 
-			// Runtime still not verified in Gate 3
-			result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Reason: "runtime evidence not collected in Gate 3"})
-			result.Findings = findings.Deduplicate(result.Findings)
+			result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected; runtime collector not integrated"})
+			result.Findings = normalizeFindings(result.Findings)
 			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
 				return &exitError{code: ExitOperational, err: fmt.Errorf("render report: %w", err)}
 			}
-			code := ExitCodeForResult(result, findings.SeverityMedium)
+			code := ExitCodeForResult(result, threshold)
 			if code != ExitSuccess {
 				return &exitError{code: code, err: errExitCode}
 			}
 			return nil
 		},
 	}
+	cmd.Flags().String("fail-on", "medium", "Minimum severity that causes exit code 1 (critical, high, medium, low, info, none)")
 	cmd.Flags().StringVar(&release, "release", "", "Installed Helm release name")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Kubernetes namespace")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context")

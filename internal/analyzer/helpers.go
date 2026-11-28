@@ -21,6 +21,9 @@ type containerSpec struct {
 	Ports           []containerPort
 	SecurityContext map[string]any
 	Image           string
+	Raw             map[string]any
+	Init            bool
+	Ephemeral       bool
 }
 
 type containerPort struct {
@@ -88,7 +91,7 @@ func extractContainers(podSpec map[string]any) []containerSpec {
 			if !ok {
 				continue
 			}
-			cs := containerSpec{Name: stringValue(m["name"]), Image: stringValue(m["image"])}
+			cs := containerSpec{Name: stringValue(m["name"]), Image: stringValue(m["image"]), Raw: m, Init: field == "initContainers", Ephemeral: field == "ephemeralContainers"}
 			if sc, ok := m["securityContext"].(map[string]any); ok {
 				cs.SecurityContext = sc
 			}

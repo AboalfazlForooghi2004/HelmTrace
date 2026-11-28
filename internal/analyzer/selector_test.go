@@ -128,3 +128,74 @@ func deploy(name, ns string, labels map[string]string) manifest.Resource {
 		"spec": map[string]any{"selector": map[string]any{"matchLabels": lbl}, "template": map[string]any{"metadata": map[string]any{"labels": lbl}, "spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "nginx", "ports": []any{map[string]any{"containerPort": 8080, "protocol": "TCP"}}}}}}}},
 	}
 }
+
+func TestSelectorAnalyzer_ExternalNameSelectorless(t *testing.T) {
+	r := svc("ext", "ns", map[string]string{})
+	r.Raw["spec"].(map[string]any)["type"] = "ExternalName"
+	r.Raw["spec"].(map[string]any)["externalName"] = "db.example.com"
+	inv := &manifest.Inventory{Resources: []manifest.Resource{r}}
+	fnds, _, err := NewSelectorAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := findRule(fnds, "HT-SVC-001")
+	if f == nil {
+		t.Fatalf("expected HT-SVC-001, got %+v", fnds)
+	}
+	if f.VerificationStatus != findings.StatusInferred || f.Severity != findings.SeverityLow {
+		t.Fatalf("ExternalName selectorless should be low/inferred: %+v", f)
+	}
+}
+
+func TestSelectorAnalyzer_NonSubsetOverlapReported(t *testing.T) {
+	inv := &manifest.Inventory{Resources: []manifest.Resource{
+		svc("svc-a", "ns", map[string]string{"app": "web", "tier": "frontend"}),
+		svc("svc-b", "ns", map[string]string{"app": "web", "track": "stable"}),
+		deploy("dep-a", "ns", map[string]string{"app": "web", "tier": "frontend", "track": "stable"}),
+	}}
+	fnds, _, _ := NewSelectorAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})
+	if !hasRule(fnds, "HT-SVC-004") {
+		t.Fatalf("expected HT-SVC-004 for non-subset overlapping selectors with shared workload, got %+v", fnds)
+	}
+}
+
+func TestSelectorAnalyzer_NodePortExposure(t *testing.T) {
+	s := svc("svc-a", "ns", map[string]string{"app": "a"})
+	s.Raw["spec"].(map[string]any)["type"] = "NodePort"
+	s.Raw["spec"].(map[string]any)["ports"] = []any{map[string]any{"port": 80, "nodePort": 30080}}
+	inv := &manifest.Inventory{Resources: []manifest.Resource{s, deploy("dep-a", "ns", map[string]string{"app": "a"})}}
+	fnds, _, _ := NewSelectorAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})
+	f := findRule(fnds, "HT-SVC-005")
+	if f == nil || f.Severity != findings.SeverityLow {
+		t.Fatalf("expected low HT-SVC-005, got %+v", fnds)
+	}
+}
+
+func TestSelectorAnalyzer_LoadBalancerExposure(t *testing.T) {
+	s := svc("svc-a", "ns", map[string]string{"app": "a"})
+	s.Raw["spec"].(map[string]any)["type"] = "LoadBalancer"
+	inv := &manifest.Inventory{Resources: []manifest.Resource{s, deploy("dep-a", "ns", map[string]string{"app": "a"})}}
+	fnds, _, _ := NewSelectorAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})
+	f := findRule(fnds, "HT-SVC-006")
+	if f == nil || f.Severity != findings.SeverityMedium {
+		t.Fatalf("expected medium HT-SVC-006, got %+v", fnds)
+	}
+}
+
+func TestSelectorAnalyzer_ExternalIPsExposure(t *testing.T) {
+	s := svc("svc-a", "ns", map[string]string{"app": "a"})
+	s.Raw["spec"].(map[string]any)["externalIPs"] = []any{"203.0.113.10"}
+	inv := &manifest.Inventory{Resources: []manifest.Resource{s, deploy("dep-a", "ns", map[string]string{"app": "a"})}}
+	fnds, _, _ := NewSelectorAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})
+	if !hasRule(fnds, "HT-SVC-006") {
+		t.Fatalf("expected HT-SVC-006, got %+v", fnds)
+	}
+}
+
+func TestSelectorAnalyzer_ClusterIPNotReportedAsExposure(t *testing.T) {
+	inv := &manifest.Inventory{Resources: []manifest.Resource{svc("svc-a", "ns", map[string]string{"app": "a"}), deploy("dep-a", "ns", map[string]string{"app": "a"})}}
+	fnds, _, _ := NewSelectorAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})
+	if hasRule(fnds, "HT-SVC-005") || hasRule(fnds, "HT-SVC-006") {
+		t.Fatalf("unexpected exposure finding: %+v", fnds)
+	}
+}

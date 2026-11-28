@@ -1,0 +1,4 @@
+apiVersion: v2
+name: malformed
+description: Fixture chart with an invalid template
+version: 0.1.0

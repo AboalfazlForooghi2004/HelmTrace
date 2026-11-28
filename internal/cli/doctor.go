@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"fmt"
+	goruntime "runtime"
+	"runtime/debug"
 
 	"github.com/helmtrace/helmtrace/internal/collector/kubernetes"
 	"github.com/helmtrace/helmtrace/internal/security/trivy"
@@ -12,6 +14,7 @@ import (
 func newDoctorCommand(version string) *cobra.Command {
 	var kubeContext string
 	var kubeconfig string
+	var trivyBinary string
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check HelmTrace environment and integrations",
@@ -21,32 +24,73 @@ func newDoctorCommand(version string) *cobra.Command {
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "HelmTrace doctor\n")
 			fmt.Fprintf(cmd.OutOrStdout(), "Version: %s\n", version)
+			fmt.Fprintf(cmd.OutOrStdout(), "Go: %s\n", goruntime.Version())
+			fmt.Fprintf(cmd.OutOrStdout(), "Helm: %s (embedded library)\n", moduleVersion("helm.sh/helm/v3"))
 
-			// Kubernetes connectivity (read-only config/client init check)
-			client, _, err := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
+			cfg := kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig}
+			if ctxName, cErr := kubernetes.CurrentContext(cfg); cErr != nil {
+				fmt.Fprintf(cmd.OutOrStdout(), "Kube context: unavailable (%s)\n", cErr.Error())
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "Kube context: %s\n", ctxName)
+			}
+
+			client, _, err := kubernetes.NewClient(cfg)
 			if err != nil {
 				fmt.Fprintf(cmd.OutOrStdout(), "Kubernetes: unavailable (%s)\n", err.Error())
 			} else {
-				_, sErr := client.Discovery().ServerVersion()
+				sv, sErr := client.Discovery().ServerVersion()
 				if sErr != nil {
 					fmt.Fprintf(cmd.OutOrStdout(), "Kubernetes: configured but unreachable (%s)\n", sErr.Error())
 				} else {
-					fmt.Fprintln(cmd.OutOrStdout(), "Kubernetes: reachable (read-only)")
+					fmt.Fprintf(cmd.OutOrStdout(), "Kubernetes: reachable (read-only), server=%s\n", sv.GitVersion)
 				}
 			}
 
-			adapter := trivy.NewAdapter("trivy")
+			adapter := trivy.NewAdapter(trivyBinary)
 			ok, ver, tErr := adapter.Available(context.Background())
 			if !ok || tErr != nil {
-				fmt.Fprintln(cmd.OutOrStdout(), "Trivy: unavailable")
+				fmt.Fprintf(cmd.OutOrStdout(), "Trivy: unavailable (%s)\n", trivyBinary)
 			} else {
-				fmt.Fprintf(cmd.OutOrStdout(), "Trivy: available (%s)\n", ver)
+				fmt.Fprintf(cmd.OutOrStdout(), "Trivy: available (%s, binary=%s)\n", ver, trivyBinary)
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Runtime collectors: not implemented in Gate 3")
+			cacheDir, cachePresent := adapter.CacheStatus()
+			switch {
+			case cacheDir == "":
+				fmt.Fprintln(cmd.OutOrStdout(), "Trivy DB/cache: location unknown; scans use --skip-db-update --skip-java-db-update and report DB/cache failures explicitly")
+			case cachePresent:
+				fmt.Fprintf(cmd.OutOrStdout(), "Trivy DB/cache: present (dir=%s); scans use --skip-db-update --skip-java-db-update\n", cacheDir)
+			default:
+				fmt.Fprintf(cmd.OutOrStdout(), "Trivy DB/cache: not found (dir=%s); HelmTrace does not download DBs, so scans report a DB/cache failure unless a cache is pre-populated\n", cacheDir)
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "Trivy scope: optional image vulnerability/misconfiguration scan; rendered-manifest config scan not implemented")
+			fmt.Fprintln(cmd.OutOrStdout(), "Kubescape: not integrated (no optional adapter implemented)")
+			fmt.Fprintln(cmd.OutOrStdout(), "Runtime collectors: not integrated; runtime checks are reported as not verified")
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context")
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	cmd.Flags().StringVar(&trivyBinary, "trivy-binary", "trivy", "Trivy binary name/path for availability check")
 	return cmd
+}
+
+func moduleVersion(path string) string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	if info.Main.Path == path && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	for _, dep := range info.Deps {
+		if dep.Path == path {
+			if dep.Replace != nil && dep.Replace.Version != "" {
+				return dep.Replace.Version
+			}
+			if dep.Version != "" {
+				return dep.Version
+			}
+		}
+	}
+	return "unknown"
 }

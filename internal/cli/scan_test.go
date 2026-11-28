@@ -26,15 +26,14 @@ func TestExecuteScanValuesOverride(t *testing.T) {
 
 	var out, errBuf bytes.Buffer
 	code := Execute([]string{"scan", "../../testdata/charts/values-override", "-f", overrideFile}, &out, &errBuf)
-	if code != ExitChecksIncomplete && code != ExitFindings {
-		t.Fatalf("expected exit %d or %d, got %d stdout=%s stderr=%s", ExitChecksIncomplete, ExitFindings, code, out.String(), errBuf.String())
+	if code != ExitSuccess && code != ExitFindings {
+		t.Fatalf("expected exit %d or %d, got %d stdout=%s stderr=%s", ExitSuccess, ExitFindings, code, out.String(), errBuf.String())
 	}
 	output := out.String()
 	for _, want := range []string{
 		"HelmTrace Scan Report",
 		"Target: ../../testdata/charts/values-override (ns=default)",
 		"helm-render: completed [static]",
-		"Result: INCOMPLETE",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("expected output to contain %q, got %q", want, output)
@@ -59,6 +58,27 @@ func TestExecuteScanValuesOverride(t *testing.T) {
 	}
 	if !containsRendered(overridden.Files, "replicas: 3") {
 		t.Fatalf("override render did not contain replicas: 3")
+	}
+}
+
+func TestExecuteScanReportsEffectiveConfigWithoutSetValues(t *testing.T) {
+	overrideFile := filepath.Join(t.TempDir(), "prod.yaml")
+	if err := os.WriteFile(overrideFile, []byte("replicaCount: 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := Execute([]string{"scan", "../../testdata/charts/values-override", "-f", overrideFile, "--set", "replicaCount=2", "--set", "password=hunter2"}, &out, &errBuf)
+	if code != ExitSuccess && code != ExitFindings {
+		t.Fatalf("expected exit %d or %d, got %d stdout=%s stderr=%s", ExitSuccess, ExitFindings, code, out.String(), errBuf.String())
+	}
+	output := out.String()
+	for _, want := range []string{"Chart version:", "Values files: " + overrideFile, "Set overrides: 2 (values not printed)"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("expected output to contain %q, got %q", want, output)
+		}
+	}
+	if strings.Contains(output, "hunter2") {
+		t.Fatalf("--set value leaked into report: %s", output)
 	}
 }
 

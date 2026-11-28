@@ -2,6 +2,8 @@ package cli
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/helmtrace/helmtrace/internal/findings"
 )
@@ -38,8 +40,32 @@ func ExitCodeForResult(result findings.AnalysisResult, threshold findings.Severi
 	if result.HasIncompleteChecks() {
 		return ExitChecksIncomplete
 	}
+	if result.HasFailedChecks() {
+		return ExitChecksIncomplete
+	}
 	if result.HasFindingsAtOrAbove(threshold) {
 		return ExitFindings
 	}
 	return ExitSuccess
+}
+
+// ParseFailOn parses a --fail-on severity. "none" disables finding-based
+// failures while still preserving incomplete-check exit codes.
+func ParseFailOn(value string) (findings.Severity, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "medium":
+		return findings.SeverityMedium, nil
+	case "critical":
+		return findings.SeverityCritical, nil
+	case "high":
+		return findings.SeverityHigh, nil
+	case "low":
+		return findings.SeverityLow, nil
+	case "info":
+		return findings.SeverityInfo, nil
+	case "none":
+		return "", nil
+	default:
+		return "", fmt.Errorf("invalid --fail-on value %q (expected critical, high, medium, low, info, or none)", value)
+	}
 }

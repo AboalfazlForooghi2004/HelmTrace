@@ -3,10 +3,12 @@ package report
 import (
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 
 	"github.com/helmtrace/helmtrace/internal/findings"
+	"golang.org/x/term"
 )
 
 type TerminalOptions struct {
@@ -30,16 +32,37 @@ func (r *TerminalReporter) Render(w io.Writer, result findings.AnalysisResult) e
 }
 
 func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResult) error {
-	fmt.Fprintf(w, "HelmTrace Scan Report\n")
+	color := r.useColor(w)
+	width := wrapWidthFor(w)
+	header := paint("HelmTrace Scan Report", ansiBold, color)
+	fmt.Fprintf(w, "%s\n", header)
+	if result.ToolVersion != "" {
+		fmt.Fprintf(w, "HelmTrace: %s\n", result.ToolVersion)
+	}
 	fmt.Fprintf(w, "Target: %s\n", targetString(result.Target))
+	fmt.Fprintf(w, "Namespace: %s\n", valueOrDefault(result.Target.Namespace, "default"))
 	fmt.Fprintf(w, "Mode: %s\n", valueOrDefault(result.Target.Mode, "unknown"))
-	fmt.Fprintf(w, "Verification: static/local analysis; live/runtime checks reported by check status\n")
+	if result.Target.ChartVersion != "" {
+		fmt.Fprintf(w, "Chart version: %s\n", sanitize(result.Target.ChartVersion))
+	}
+	if len(result.Target.ValuesFiles) > 0 {
+		fmt.Fprintf(w, "Values files: %s\n", sanitize(strings.Join(result.Target.ValuesFiles, ", ")))
+	}
+	if result.Target.SetOverrides > 0 {
+		fmt.Fprintf(w, "Set overrides: %d (values not printed)\n", result.Target.SetOverrides)
+	}
+	fmt.Fprintf(w, "Verification: %s\n", verificationSummary(result))
+	fmt.Fprintf(w, "Runtime evidence: %s\n", runtimeEvidenceSummary(result))
 	fmt.Fprintf(w, "Generated: %s\n\n", result.GeneratedAt.Format("2006-01-02T15:04:05Z07:00"))
 
 	s := result.Summarize()
 	fmt.Fprintf(w, "Summary: Critical=%d High=%d Medium=%d Low=%d Info=%d Findings=%d\n", s.Critical, s.High, s.Medium, s.Low, s.Info, len(result.Findings))
+	if cats := categorySummary(result.Findings); cats != "" {
+		fmt.Fprintf(w, "Categories: %s\n", cats)
+	}
 	completed, skipped, failed := result.CheckCounts()
-	fmt.Fprintf(w, "Checks: completed=%d skipped=%d failed=%d total=%d\n\n", completed, skipped, failed, len(result.Checks))
+	notApplicable := len(result.Checks) - completed - skipped - failed
+	fmt.Fprintf(w, "Checks: completed=%d skipped=%d failed=%d not_applicable=%d total=%d\n\n", completed, skipped, failed, notApplicable, len(result.Checks))
 
 	if len(result.Findings) == 0 {
 		fmt.Fprintln(w, "Findings: none")
@@ -47,18 +70,25 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 		fmt.Fprintln(w, "Findings:")
 		sorted := sortFindings(result.Findings)
 		for i, f := range sorted {
-			fmt.Fprintf(w, "%d) [%s] %s (%s)\n", i+1, f.Severity, f.Title, f.RuleID)
+			sev := paint(fmt.Sprintf("[%s]", f.Severity), severityColor(f.Severity), color)
+			fmt.Fprintf(w, "%d) %s %s (%s)\n", i+1, sev, sanitize(f.Title), f.RuleID)
+			if f.ID != "" {
+				fmt.Fprintf(w, "   ID: %s\n", f.ID)
+			}
 			fmt.Fprintf(w, "   Category: %s | Source: %s | Verification: %s/%s\n", f.Category, f.Source, f.VerificationMethod, f.VerificationStatus)
 			fmt.Fprintf(w, "   Resource: %s\n", formatResource(f.Resource))
 			fmt.Fprintf(w, "   EvidenceSource: %s\n", formatEvidenceSource(f.EvidenceSource))
 			if f.Description != "" {
-				fmt.Fprintf(w, "   Description: %s\n", sanitize(f.Description))
+				writeWrapped(w, "   Description: ", sanitize(f.Description), width)
 			}
 			if f.Evidence != "" {
-				fmt.Fprintf(w, "   Evidence: %s\n", sanitize(f.Evidence))
+				writeWrapped(w, "   Evidence: ", sanitize(f.Evidence), width)
 			}
 			if f.Recommendation != "" {
-				fmt.Fprintf(w, "   Recommendation: %s\n", sanitize(f.Recommendation))
+				writeWrapped(w, "   Recommendation: ", sanitize(f.Recommendation), width)
+			}
+			if len(f.RelatedFindings) > 0 {
+				fmt.Fprintf(w, "   Related: %s\n", strings.Join(f.RelatedFindings, ", "))
 			}
 			if i != len(sorted)-1 {
 				fmt.Fprintln(w)
@@ -84,8 +114,8 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 			fmt.Fprintln(w, line)
 		}
 	}
-	if result.HasIncompleteChecks() {
-		fmt.Fprintln(w, "\nResult: INCOMPLETE - required checks were skipped or failed; this is not a clean scan.")
+	if result.HasIncompleteOrFailedChecks() {
+		fmt.Fprintln(w, "\nResult: INCOMPLETE - required checks were skipped/failed or a selected check failed; this is not a clean result.")
 	} else if len(result.Findings) > 0 {
 		fmt.Fprintln(w, "\nResult: COMPLETED WITH FINDINGS")
 	} else {
@@ -94,18 +124,175 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 	return nil
 }
 
+const (
+	ansiReset   = "\033[0m"
+	ansiBold    = "\033[1m"
+	ansiRed     = "\033[31m"
+	ansiBoldRed = "\033[1;31m"
+	ansiYellow  = "\033[33m"
+	ansiCyan    = "\033[36m"
+	ansiBlue    = "\033[34m"
+)
+
+func (r *TerminalReporter) useColor(w io.Writer) bool {
+	if r.opts.NoColor {
+		return false
+	}
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func paint(s, code string, enabled bool) string {
+	if !enabled || code == "" {
+		return s
+	}
+	return code + s + ansiReset
+}
+
+func severityColor(s findings.Severity) string {
+	switch s {
+	case findings.SeverityCritical:
+		return ansiBoldRed
+	case findings.SeverityHigh:
+		return ansiRed
+	case findings.SeverityMedium:
+		return ansiYellow
+	case findings.SeverityLow:
+		return ansiCyan
+	case findings.SeverityInfo:
+		return ansiBlue
+	default:
+		return ""
+	}
+}
+
+func verificationSummary(result findings.AnalysisResult) string {
+	set := map[string]bool{}
+	for _, f := range result.Findings {
+		if f.VerificationMethod != "" {
+			set[string(f.VerificationMethod)] = true
+		}
+	}
+	for _, c := range result.Checks {
+		if c.Status == findings.CheckCompleted && c.VerificationMethod != "" {
+			set[string(c.VerificationMethod)] = true
+		}
+	}
+	if len(set) == 0 {
+		return "none"
+	}
+	methods := make([]string, 0, len(set))
+	for m := range set {
+		methods = append(methods, m)
+	}
+	sort.Strings(methods)
+	return strings.Join(methods, ", ")
+}
+
+func runtimeEvidenceSummary(result findings.AnalysisResult) string {
+	for _, f := range result.Findings {
+		if f.VerificationMethod == findings.VerificationRuntime {
+			return "collected"
+		}
+	}
+	for _, c := range result.Checks {
+		if c.Status == findings.CheckCompleted && c.VerificationMethod == findings.VerificationRuntime {
+			return "collected"
+		}
+	}
+	return "not collected"
+}
+
+func categorySummary(in []findings.Finding) string {
+	counts := map[string]int{}
+	for _, f := range in {
+		counts[string(f.Category)]++
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
+	}
+	return strings.Join(parts, " ")
+}
+
+// wrapWidthFor returns a wrap width based on the terminal attached to w when
+// there is one, falling back to 100 columns for files, pipes, and buffers.
+// Extremely narrow or wide terminal sizes are clamped to keep output readable.
+func wrapWidthFor(w io.Writer) int {
+	const (
+		fallback = 100
+		minWidth = 60
+		maxWidth = 160
+	)
+	f, ok := w.(*os.File)
+	if !ok {
+		return fallback
+	}
+	width, _, err := term.GetSize(int(f.Fd()))
+	if err != nil || width <= 0 {
+		return fallback
+	}
+	if width < minWidth {
+		return minWidth
+	}
+	if width > maxWidth {
+		return maxWidth
+	}
+	return width
+}
+
+func writeWrapped(w io.Writer, prefix, value string, width int) {
+	if width <= len(prefix)+10 {
+		fmt.Fprintf(w, "%s%s\n", prefix, value)
+		return
+	}
+	words := strings.Fields(value)
+	if len(words) == 0 {
+		return
+	}
+	line := prefix
+	for _, word := range words {
+		if len(line) > len(prefix) && len(line)+1+len(word) > width {
+			fmt.Fprintln(w, line)
+			line = strings.Repeat(" ", len(prefix)) + word
+			continue
+		}
+		if len(line) > len(prefix) {
+			line += " "
+		}
+		line += word
+	}
+	fmt.Fprintln(w, line)
+}
+
 func (r *TerminalReporter) renderCompact(w io.Writer, result findings.AnalysisResult) error {
 	s := result.Summarize()
 	completed, skipped, failed := result.CheckCounts()
-	fmt.Fprintf(w, "target=%s findings=%d critical=%d high=%d medium=%d low=%d info=%d checks=%d completed=%d skipped=%d failed=%d\n",
-		targetString(result.Target), len(result.Findings), s.Critical, s.High, s.Medium, s.Low, s.Info, len(result.Checks), completed, skipped, failed)
+	notApplicable := len(result.Checks) - completed - skipped - failed
+	fmt.Fprintf(w, "target=%s chart_version=%q values_files=%d set_overrides=%d findings=%d critical=%d high=%d medium=%d low=%d info=%d checks=%d completed=%d skipped=%d failed=%d not_applicable=%d\n",
+		targetString(result.Target), sanitize(result.Target.ChartVersion), len(result.Target.ValuesFiles), result.Target.SetOverrides, len(result.Findings), s.Critical, s.High, s.Medium, s.Low, s.Info, len(result.Checks), completed, skipped, failed, notApplicable)
 	for _, f := range sortFindings(result.Findings) {
 		fmt.Fprintf(w, "finding severity=%s rule=%s resource=%s verification=%s/%s title=%q\n", f.Severity, f.RuleID, formatResource(f.Resource), f.VerificationMethod, f.VerificationStatus, sanitize(f.Title))
 	}
 	for _, c := range sortChecks(result.Checks) {
 		fmt.Fprintf(w, "check name=%s status=%s verification=%s reason=%q\n", c.Name, c.Status, c.VerificationMethod, sanitize(c.Reason))
 	}
-	if result.HasIncompleteChecks() {
+	if result.HasIncompleteOrFailedChecks() {
 		fmt.Fprintln(w, "result=incomplete")
 	} else if len(result.Findings) > 0 {
 		fmt.Fprintln(w, "result=findings")
@@ -157,19 +344,21 @@ func severityRank(s findings.Severity) int {
 }
 
 func targetString(t findings.AnalysisTarget) string {
-	if t.ChartPath != "" && t.Namespace != "" {
-		return t.ChartPath + " (ns=" + t.Namespace + ")"
+	var out string
+	switch {
+	case t.ChartPath != "" && t.Release != "":
+		out = "chart=" + t.ChartPath + " release=" + t.Release
+	case t.ChartPath != "":
+		out = t.ChartPath
+	case t.Release != "":
+		out = "release=" + t.Release
+	default:
+		return "unknown"
 	}
-	if t.ChartPath != "" {
-		return t.ChartPath
+	if t.Namespace != "" {
+		out += " (ns=" + t.Namespace + ")"
 	}
-	if t.Release != "" && t.Namespace != "" {
-		return "release=" + t.Release + " (ns=" + t.Namespace + ")"
-	}
-	if t.Release != "" {
-		return t.Release
-	}
-	return "unknown"
+	return out
 }
 
 func formatResource(r findings.ResourceRef) string {

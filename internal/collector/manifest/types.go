@@ -19,6 +19,25 @@ type Resource struct {
 	Annotations map[string]string `json:"annotations,omitempty" yaml:"annotations,omitempty"`
 	Source      SourceRef         `json:"source" yaml:"source"`
 	Raw         map[string]any    `json:"-" yaml:"-"` // retained for future analyzers; never serialized directly
+	Ownership   *Ownership        `json:"ownership,omitempty" yaml:"ownership,omitempty"`
+}
+
+// OwnershipConfidence represents how confidently a resource can be attributed to a Helm release.
+type OwnershipConfidence string
+
+const (
+	OwnershipNone    OwnershipConfidence = "none"
+	OwnershipWeak    OwnershipConfidence = "weak"
+	OwnershipStrong  OwnershipConfidence = "strong"
+	OwnershipUnknown OwnershipConfidence = "unknown"
+)
+
+// Ownership captures release ownership evidence for a resource.
+type Ownership struct {
+	Release    string              `json:"release,omitempty" yaml:"release,omitempty"`
+	Confidence OwnershipConfidence `json:"confidence,omitempty" yaml:"confidence,omitempty"`
+	Evidence   []string            `json:"evidence,omitempty" yaml:"evidence,omitempty"`
+	Conflicts  []string            `json:"conflicts,omitempty" yaml:"conflicts,omitempty"`
 }
 
 // Identity returns a stable identity string.

@@ -31,7 +31,7 @@ func (a *CoreSecurityAnalyzer) Analyze(_ context.Context, input Input) ([]findin
 		podSpec := podSpecFromResource(r)
 		out = append(out, analyzePodSecurity(r, pt, podSpec)...)
 		for _, c := range pt.Containers {
-			out = append(out, analyzeContainerSecurity(r, c)...)
+			out = append(out, analyzeContainerSecurity(r, c, podSpec)...)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -67,7 +67,7 @@ func podSpecFromResource(r manifest.Resource) map[string]any {
 	}
 }
 
-func analyzePodSecurity(r manifest.Resource, pt podTemplate, podSpec map[string]any) []findings.Finding {
+func analyzePodSecurity(r manifest.Resource, _ podTemplate, podSpec map[string]any) []findings.Finding {
 	var out []findings.Finding
 	if boolTrue(podSpec["hostNetwork"]) {
 		out = append(out, makeFinding("HT-SEC-005", "hostNetwork is enabled", findings.SeverityHigh, r, "", "Pod spec enables hostNetwork=true.", "spec.hostNetwork=true", "Disable hostNetwork unless there is a strict node-network requirement."))
@@ -92,34 +92,32 @@ func analyzePodSecurity(r manifest.Resource, pt podTemplate, podSpec map[string]
 			}
 		}
 	}
-	// runAsNonRoot at pod level missing/false is evaluated in container context too; emit pod-level only when pod explicitly false and no container override true? Keep simple conservative: explicit false.
-	if podSC, ok := podSpec["securityContext"].(map[string]any); ok {
-		if b, ok := boolValue(podSC["runAsNonRoot"]); ok && !b {
-			out = append(out, makeFinding("HT-SEC-002", "runAsNonRoot is explicitly disabled", findings.SeverityMedium, r, "", "Pod securityContext explicitly sets runAsNonRoot=false.", "spec.securityContext.runAsNonRoot=false", "Set runAsNonRoot=true and use a non-root user where possible."))
-		}
-		if runAsUser, ok := podSC["runAsUser"]; ok && intValue(runAsUser) == 0 {
-			out = append(out, makeFinding("HT-SEC-003", "Pod is configured to run as root user", findings.SeverityMedium, r, "", "Pod securityContext sets runAsUser=0.", "spec.securityContext.runAsUser=0", "Run workloads as a non-root user (runAsUser != 0) unless strictly required."))
-		}
-	}
-	_ = pt
 	return out
 }
 
-func analyzeContainerSecurity(r manifest.Resource, c containerSpec) []findings.Finding {
+func analyzeContainerSecurity(r manifest.Resource, c containerSpec, podSpec map[string]any) []findings.Finding {
 	var out []findings.Finding
 	sc := c.SecurityContext
+	podSC, _ := podSpec["securityContext"].(map[string]any)
+
 	if boolTrue(sc["privileged"]) {
 		out = append(out, makeFinding("HT-SEC-001", "Container is privileged", findings.SeverityCritical, r, c.Name, "Container securityContext enables privileged mode.", fmt.Sprintf("container=%s securityContext.privileged=true", c.Name), "Disable privileged mode; grant only specific Linux capabilities if needed."))
 	}
 	if b, ok := boolValue(sc["allowPrivilegeEscalation"]); ok && b {
 		out = append(out, makeFinding("HT-SEC-004", "Privilege escalation is allowed", findings.SeverityHigh, r, c.Name, "Container securityContext allows privilege escalation.", fmt.Sprintf("container=%s securityContext.allowPrivilegeEscalation=true", c.Name), "Set allowPrivilegeEscalation=false unless explicitly required."))
 	}
-	if b, ok := boolValue(sc["runAsNonRoot"]); ok && !b {
-		out = append(out, makeFinding("HT-SEC-002", "runAsNonRoot is explicitly disabled", findings.SeverityMedium, r, c.Name, "Container securityContext explicitly sets runAsNonRoot=false.", fmt.Sprintf("container=%s securityContext.runAsNonRoot=false", c.Name), "Set runAsNonRoot=true and use a non-root user where possible."))
+
+	// Effective runAsNonRoot: container overrides pod.
+	if eff, ok, src := effectiveBool(podSC, sc, "runAsNonRoot"); ok && !eff {
+		ev := fmt.Sprintf("container=%s effective runAsNonRoot=false (%s)", c.Name, src)
+		out = append(out, makeFinding("HT-SEC-002", "runAsNonRoot is explicitly disabled", findings.SeverityMedium, r, c.Name, "Effective security context explicitly sets runAsNonRoot=false.", ev, "Set runAsNonRoot=true and use a non-root user where possible."))
 	}
-	if runAsUser, ok := sc["runAsUser"]; ok && intValue(runAsUser) == 0 {
-		out = append(out, makeFinding("HT-SEC-003", "Container is configured to run as root user", findings.SeverityMedium, r, c.Name, "Container securityContext sets runAsUser=0.", fmt.Sprintf("container=%s securityContext.runAsUser=0", c.Name), "Run containers as a non-root user (runAsUser != 0) unless strictly required."))
+	// Effective runAsUser: container overrides pod.
+	if eff, ok, src := effectiveInt64(podSC, sc, "runAsUser"); ok && eff == 0 {
+		ev := fmt.Sprintf("container=%s effective runAsUser=0 (%s)", c.Name, src)
+		out = append(out, makeFinding("HT-SEC-003", "Container is configured to run as root user", findings.SeverityMedium, r, c.Name, "Effective security context sets runAsUser=0.", ev, "Run containers as a non-root user (runAsUser != 0) unless strictly required."))
 	}
+
 	if caps, ok := sc["capabilities"].(map[string]any); ok {
 		if add, ok := caps["add"].([]any); ok {
 			for _, cap := range add {
@@ -130,7 +128,136 @@ func analyzeContainerSecurity(r manifest.Resource, c containerSpec) []findings.F
 			}
 		}
 	}
+
+	// Missing runAsNonRoot is a hardening observation, not proof that the
+	// container runs as root: the image user is not known from manifests.
+	_, runAsNonRootSet, _ := effectiveBool(podSC, sc, "runAsNonRoot")
+	_, runAsUserSet, _ := effectiveInt64(podSC, sc, "runAsUser")
+	if !runAsNonRootSet && !runAsUserSet {
+		f := makeFinding("HT-SEC-012", "runAsNonRoot is not configured", findings.SeverityLow, r, c.Name,
+			"Neither the pod nor container securityContext sets runAsNonRoot or runAsUser. Whether the container actually runs as root depends on the image and runtime defaults.",
+			fmt.Sprintf("container=%s securityContext.runAsNonRoot missing; securityContext.runAsUser missing", c.Name),
+			"Set runAsNonRoot=true (and a non-root runAsUser where appropriate) so the kubelet rejects root execution.")
+		f.VerificationStatus = findings.StatusInferred
+		f.Confidence = findings.ConfidenceMedium
+		out = append(out, f)
+	}
+
+	if name, found := hardcodedCredentialEnv(c.Raw); found {
+		f := makeFinding("HT-SEC-010", "Credential-like value is embedded in the manifest", findings.SeverityMedium, r, c.Name,
+			"A container environment variable with a credential-like name is set to a literal value in the rendered manifest. The value is intentionally not printed.",
+			fmt.Sprintf("container=%s env.%s=<redacted literal value>", c.Name, name),
+			"Use a Secret reference (env.valueFrom.secretKeyRef) or an external secret manager instead of embedding credentials in chart templates or values.")
+		f.Confidence = findings.ConfidenceMedium
+		out = append(out, f)
+	}
+
+	missing := missingResourceLimits(c.Raw)
+	if containsString(missing, "limits") {
+		f := makeFinding("HT-SEC-011", "Container has no resource limits", findings.SeverityLow, r, c.Name,
+			"The container does not declare resource limits. This is a reliability and hardening observation; it does not prove the workload is currently unhealthy.",
+			fmt.Sprintf("container=%s missing resources=%s", c.Name, strings.Join(missing, ",")),
+			"Set CPU and memory requests/limits appropriate for the workload to bound resource consumption.")
+		f.Category = findings.CategoryReliability
+		f.Confidence = findings.ConfidenceMedium
+		out = append(out, f)
+	}
 	return out
+}
+
+func hardcodedCredentialEnv(raw map[string]any) (string, bool) {
+	if raw == nil {
+		return "", false
+	}
+	env, ok := raw["env"].([]any)
+	if !ok {
+		return "", false
+	}
+	for _, item := range env {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := stringValue(m["name"])
+		value, hasValue := m["value"].(string)
+		if name == "" || !hasValue || strings.TrimSpace(value) == "" {
+			continue
+		}
+		if credentialLikeName(name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func credentialLikeName(name string) bool {
+	upper := strings.ToUpper(name)
+	replacer := strings.NewReplacer("-", "_", ".", "_", "/", "_")
+	upper = replacer.Replace(upper)
+	tokens := strings.FieldsFunc(upper, func(r rune) bool { return r == '_' || r == ' ' })
+	for _, t := range tokens {
+		switch t {
+		case "PASSWORD", "PASSWD", "SECRET", "SECRETS", "TOKEN", "CREDENTIAL", "CREDENTIALS", "APIKEY":
+			return true
+		}
+	}
+	for _, compound := range []string{"API_KEY", "ACCESS_KEY", "PRIVATE_KEY", "SECRET_KEY", "AUTH_TOKEN"} {
+		if strings.Contains(upper, compound) {
+			return true
+		}
+	}
+	return false
+}
+
+func missingResourceLimits(raw map[string]any) []string {
+	if raw == nil {
+		return []string{"limits"}
+	}
+	resources, _ := raw["resources"].(map[string]any)
+	if resources == nil {
+		return []string{"limits"}
+	}
+	var missing []string
+	if !hasNonEmptyMap(resources["requests"]) {
+		missing = append(missing, "requests")
+	}
+	if !hasNonEmptyMap(resources["limits"]) {
+		missing = append(missing, "limits")
+	}
+	return missing
+}
+
+func hasNonEmptyMap(v any) bool {
+	m, ok := v.(map[string]any)
+	return ok && len(m) > 0
+}
+
+func effectiveBool(podSC, containerSC map[string]any, key string) (value bool, ok bool, source string) {
+	if containerSC != nil {
+		if v, exists := boolValue(containerSC[key]); exists {
+			return v, true, "container.securityContext." + key
+		}
+	}
+	if podSC != nil {
+		if v, exists := boolValue(podSC[key]); exists {
+			return v, true, "pod.securityContext." + key
+		}
+	}
+	return false, false, ""
+}
+
+func effectiveInt64(podSC, containerSC map[string]any, key string) (value int64, ok bool, source string) {
+	if containerSC != nil {
+		if raw, exists := containerSC[key]; exists {
+			return int64(intValue(raw)), true, "container.securityContext." + key
+		}
+	}
+	if podSC != nil {
+		if raw, exists := podSC[key]; exists {
+			return int64(intValue(raw)), true, "pod.securityContext." + key
+		}
+	}
+	return 0, false, ""
 }
 
 func boolTrue(v any) bool {

@@ -151,6 +151,14 @@ func collectionCheckNameForKind(kind string) string {
 		return "kubernetes-api-jobs"
 	case "cronjob", "cronjobs":
 		return "kubernetes-api-cronjobs"
+	case "networkpolicy", "networkpolicies":
+		return "kubernetes-api-networkpolicies"
+	case "serviceaccount", "serviceaccounts":
+		return "kubernetes-api-serviceaccounts"
+	case "role", "roles":
+		return "kubernetes-api-roles"
+	case "rolebinding", "rolebindings":
+		return "kubernetes-api-rolebindings"
 	default:
 		return ""
 	}

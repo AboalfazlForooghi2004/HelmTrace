@@ -11,20 +11,34 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 )
 
 // Options configures live collection.
 type Options struct {
-	Namespace string
+	Namespace   string
+	ReleaseName string // optional: filter resources belonging to this Helm release
 }
 
 // Result contains collected live resources and check statuses.
 type Result struct {
 	Inventory *manifest.Inventory
 	Checks    []findings.CheckResult
+}
+
+// CollectionResult contains all namespace resources and release ownership classification.
+// It allows analyzers to separate namespace-wide discovery from release-scoped evaluation.
+type CollectionResult struct {
+	AllResources     []manifest.Resource
+	ReleaseResources []manifest.Resource
+	OtherResources   []manifest.Resource
+	UnknownResources []manifest.Resource
+	Checks           []findings.CheckResult
 }
 
 // Collector fetches live Kubernetes resources read-only.
@@ -38,15 +52,40 @@ func NewCollector(client kubernetes.Interface) *Collector {
 }
 
 func (c *Collector) Collect(ctx context.Context, opts Options) (*Result, error) {
-	if c.client == nil {
-		return nil, fmt.Errorf("kubernetes client is nil")
+	all, err := c.CollectAll(ctx, opts.Namespace)
+	if err != nil {
+		return nil, err
 	}
 	ns := strings.TrimSpace(opts.Namespace)
 	if ns == "" {
 		ns = "default"
 	}
 	inv := &manifest.Inventory{Namespace: ns}
-	res := &Result{Inventory: inv}
+	res := &Result{Inventory: inv, Checks: all.Checks}
+	if strings.TrimSpace(opts.ReleaseName) == "" {
+		inv.Resources = append(inv.Resources, all.AllResources...)
+		return res, nil
+	}
+	inv.Resources = append(inv.Resources, all.ReleaseResourcesFor(opts.ReleaseName)...)
+	for i := range res.Checks {
+		if strings.HasPrefix(res.Checks[i].Name, "kubernetes-api-") && res.Checks[i].Status == findings.CheckCompleted {
+			res.Checks[i].Reason += fmt.Sprintf(" (filtered to release %q)", opts.ReleaseName)
+		}
+	}
+	return res, nil
+}
+
+// CollectAll collects namespace resources and classifies ownership for the requested release.
+// It never filters out namespace resources before analysis; classification is metadata only.
+func (c *Collector) CollectAll(ctx context.Context, namespace string) (*CollectionResult, error) {
+	if c.client == nil {
+		return nil, fmt.Errorf("kubernetes client is nil")
+	}
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	res := &CollectionResult{}
 
 	type fetch struct {
 		name string
@@ -62,6 +101,10 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Result, error) 
 		{name: "replicasets", fn: c.collectReplicaSets},
 		{name: "jobs", fn: c.collectJobs},
 		{name: "cronjobs", fn: c.collectCronJobs},
+		{name: "networkpolicies", fn: c.collectNetworkPolicies},
+		{name: "serviceaccounts", fn: c.collectServiceAccounts},
+		{name: "roles", fn: c.collectRoles},
+		{name: "rolebindings", fn: c.collectRoleBindings},
 	}
 	for _, f := range fetches {
 		items, err := f.fn(ctx, ns)
@@ -73,13 +116,49 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Result, error) 
 			})
 			continue
 		}
-		inv.Resources = append(inv.Resources, items...)
+		res.AllResources = append(res.AllResources, items...)
 		res.Checks = append(res.Checks, findings.CheckResult{
 			Name: "kubernetes-api-" + f.name, Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI,
 			Reason: fmt.Sprintf("collected %d %s", len(items), f.name),
 		})
 	}
 	return res, nil
+}
+
+func (r *CollectionResult) ReleaseResourcesFor(releaseName string) []manifest.Resource {
+	if r == nil {
+		return nil
+	}
+	out := make([]manifest.Resource, 0, len(r.AllResources))
+	for _, item := range r.AllResources {
+		own := ReleaseOwnership(item, releaseName)
+		cp := item
+		ownCopy := own
+		cp.Ownership = &ownCopy
+		if own.Confidence == manifest.OwnershipStrong {
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+// ClassifyReleaseOwnership annotates resources with ownership metadata for a release.
+func ClassifyReleaseOwnership(resources []manifest.Resource, releaseName string) (release, other, unknown []manifest.Resource) {
+	for _, item := range resources {
+		own := ReleaseOwnership(item, releaseName)
+		cp := item
+		ownCopy := own
+		cp.Ownership = &ownCopy
+		switch own.Confidence {
+		case manifest.OwnershipStrong:
+			release = append(release, cp)
+		case manifest.OwnershipNone:
+			other = append(other, cp)
+		default:
+			unknown = append(unknown, cp)
+		}
+	}
+	return release, other, unknown
 }
 
 func classifyAPIError(err error) (findings.CheckStatus, string) {
@@ -103,6 +182,107 @@ func classifyAPIError(err error) (findings.CheckStatus, string) {
 	default:
 		return findings.CheckFailed, "kubernetes API request failed"
 	}
+}
+
+// ReleaseOwnership evaluates Helm release ownership metadata conservatively.
+// It never treats name-prefix matches as ownership evidence.
+func ReleaseOwnership(r manifest.Resource, releaseName string) manifest.Ownership {
+	releaseName = strings.TrimSpace(releaseName)
+	own := manifest.Ownership{Release: releaseName, Confidence: manifest.OwnershipUnknown}
+	if releaseName == "" {
+		own.Confidence = manifest.OwnershipNone
+		return own
+	}
+	managedBy, hasManaged := r.Labels["app.kubernetes.io/managed-by"]
+	instance, hasInstance := r.Labels["app.kubernetes.io/instance"]
+	annRelease, hasAnnRelease := r.Annotations["meta.helm.sh/release-name"]
+	annNS, hasAnnNS := r.Annotations["meta.helm.sh/release-namespace"]
+	legacy, hasLegacy := r.Labels["release"]
+
+	strongMatch := false
+	strongConflict := false
+
+	if hasInstance {
+		if instance == releaseName {
+			if !hasManaged || strings.EqualFold(managedBy, "Helm") {
+				strongMatch = true
+				own.Evidence = append(own.Evidence, "label:app.kubernetes.io/instance")
+				if hasManaged {
+					own.Evidence = append(own.Evidence, "label:app.kubernetes.io/managed-by=Helm")
+				}
+			} else {
+				strongConflict = true
+				own.Conflicts = append(own.Conflicts, "app.kubernetes.io/instance matches but managed-by is not Helm")
+			}
+		} else {
+			if !hasManaged || strings.EqualFold(managedBy, "Helm") {
+				strongConflict = true
+				own.Conflicts = append(own.Conflicts, "app.kubernetes.io/instance belongs to different release")
+			}
+		}
+	}
+	if hasAnnRelease {
+		if annRelease == releaseName {
+			if !hasAnnNS || r.Namespace == "" || annNS == r.Namespace {
+				strongMatch = true
+				own.Evidence = append(own.Evidence, "annotation:meta.helm.sh/release-name")
+				if hasAnnNS {
+					own.Evidence = append(own.Evidence, "annotation:meta.helm.sh/release-namespace")
+				}
+			} else {
+				strongConflict = true
+				own.Conflicts = append(own.Conflicts, "meta.helm.sh/release-namespace conflicts")
+			}
+		} else {
+			strongConflict = true
+			own.Conflicts = append(own.Conflicts, "meta.helm.sh/release-name belongs to different release")
+		}
+	}
+	if hasLegacy {
+		if legacy == releaseName {
+			if !hasManaged || strings.EqualFold(managedBy, "Helm") {
+				strongMatch = true
+				own.Evidence = append(own.Evidence, "label:release")
+			}
+		} else if !hasManaged || strings.EqualFold(managedBy, "Helm") {
+			strongConflict = true
+			own.Conflicts = append(own.Conflicts, "legacy release label belongs to different release")
+		}
+	}
+
+	if strongMatch && !strongConflict {
+		own.Confidence = manifest.OwnershipStrong
+		return own
+	}
+	if strongConflict {
+		own.Confidence = manifest.OwnershipNone
+		return own
+	}
+	if hasInstance || hasAnnRelease || hasLegacy || hasManaged {
+		own.Confidence = manifest.OwnershipUnknown
+		return own
+	}
+	own.Confidence = manifest.OwnershipUnknown
+	return own
+}
+
+func belongsToRelease(r manifest.Resource, releaseName string) bool {
+	own := ReleaseOwnership(r, releaseName)
+	return own.Confidence == manifest.OwnershipStrong
+}
+
+func filterByRelease(items []manifest.Resource, releaseName string) []manifest.Resource {
+	releaseName = strings.TrimSpace(releaseName)
+	if releaseName == "" {
+		return items
+	}
+	out := make([]manifest.Resource, 0, len(items))
+	for _, r := range items {
+		if belongsToRelease(r, releaseName) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func sanitizeErr(err error) string {
@@ -229,6 +409,56 @@ func (c *Collector) collectCronJobs(ctx context.Context, ns string) ([]manifest.
 	return out, nil
 }
 
+func (c *Collector) collectNetworkPolicies(ctx context.Context, ns string) ([]manifest.Resource, error) {
+	list, err := c.client.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]manifest.Resource, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, networkPolicyResource(&list.Items[i]))
+	}
+	return out, nil
+}
+
+func (c *Collector) collectServiceAccounts(ctx context.Context, ns string) ([]manifest.Resource, error) {
+	list, err := c.client.CoreV1().ServiceAccounts(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]manifest.Resource, 0, len(list.Items))
+	for i := range list.Items {
+		sa := &list.Items[i]
+		raw := map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": metaRaw(sa.ObjectMeta)}
+		out = append(out, baseResource("v1", "ServiceAccount", sa.Namespace, sa.Name, sa.Labels, sa.Annotations, raw))
+	}
+	return out, nil
+}
+
+func (c *Collector) collectRoles(ctx context.Context, ns string) ([]manifest.Resource, error) {
+	list, err := c.client.RbacV1().Roles(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]manifest.Resource, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, roleResource(&list.Items[i]))
+	}
+	return out, nil
+}
+
+func (c *Collector) collectRoleBindings(ctx context.Context, ns string) ([]manifest.Resource, error) {
+	list, err := c.client.RbacV1().RoleBindings(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]manifest.Resource, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, roleBindingResource(&list.Items[i]))
+	}
+	return out, nil
+}
+
 func baseResource(apiVersion, kind, ns, name string, labels, annotations map[string]string, raw map[string]any) manifest.Resource {
 	return manifest.Resource{
 		APIVersion: apiVersion, Kind: kind, Namespace: ns, Name: name,
@@ -285,9 +515,18 @@ func serviceResource(s *corev1.Service) manifest.Resource {
 		if p.TargetPort.IntVal != 0 {
 			pm["targetPort"] = int(p.TargetPort.IntVal)
 		}
+		if p.NodePort != 0 {
+			pm["nodePort"] = int(p.NodePort)
+		}
 		ports = append(ports, pm)
 	}
 	spec := map[string]any{"selector": stringAnyMap(s.Spec.Selector), "ports": ports}
+	if s.Spec.Type != "" {
+		spec["type"] = string(s.Spec.Type)
+	}
+	if len(s.Spec.ExternalIPs) > 0 {
+		spec["externalIPs"] = toAnySlice(s.Spec.ExternalIPs)
+	}
 	raw := map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": metaRaw(s.ObjectMeta), "spec": spec}
 	return baseResource("v1", "Service", s.Namespace, s.Name, s.Labels, s.Annotations, raw)
 }
@@ -335,7 +574,31 @@ func podSpecRaw(spec corev1.PodSpec) map[string]any {
 	for _, c := range spec.Containers {
 		containers = append(containers, containerRaw(c))
 	}
+	initContainers := []any{}
+	for _, c := range spec.InitContainers {
+		initContainers = append(initContainers, containerRaw(c))
+	}
 	raw := map[string]any{"containers": containers}
+	if len(initContainers) > 0 {
+		raw["initContainers"] = initContainers
+	}
+	if sc := podSecurityContextRaw(spec.SecurityContext); len(sc) > 0 {
+		raw["securityContext"] = sc
+	}
+	if spec.ServiceAccountName != "" {
+		raw["serviceAccountName"] = spec.ServiceAccountName
+	}
+	if len(spec.Volumes) > 0 {
+		vols := []any{}
+		for _, v := range spec.Volumes {
+			vm := map[string]any{"name": v.Name}
+			if v.HostPath != nil {
+				vm["hostPath"] = map[string]any{"path": v.HostPath.Path}
+			}
+			vols = append(vols, vm)
+		}
+		raw["volumes"] = vols
+	}
 	if spec.HostNetwork {
 		raw["hostNetwork"] = true
 	}
@@ -364,7 +627,106 @@ func containerRaw(c corev1.Container) map[string]any {
 	if len(ports) > 0 {
 		m["ports"] = ports
 	}
+	if sc := containerSecurityContextRaw(c.SecurityContext); len(sc) > 0 {
+		m["securityContext"] = sc
+	}
+	if res := resourceRequirementsRaw(c.Resources); len(res) > 0 {
+		m["resources"] = res
+	}
+	if len(c.Env) > 0 {
+		env := []any{}
+		for _, e := range c.Env {
+			em := map[string]any{"name": e.Name}
+			if e.Value != "" {
+				em["value"] = e.Value
+			}
+			env = append(env, em)
+		}
+		m["env"] = env
+	}
 	return m
+}
+
+func podSecurityContextRaw(sc *corev1.PodSecurityContext) map[string]any {
+	if sc == nil {
+		return nil
+	}
+	out := map[string]any{}
+	if sc.RunAsNonRoot != nil {
+		out["runAsNonRoot"] = *sc.RunAsNonRoot
+	}
+	if sc.RunAsUser != nil {
+		out["runAsUser"] = int64(*sc.RunAsUser)
+	}
+	if sc.RunAsGroup != nil {
+		out["runAsGroup"] = int64(*sc.RunAsGroup)
+	}
+	if sc.FSGroup != nil {
+		out["fsGroup"] = int64(*sc.FSGroup)
+	}
+	return out
+}
+
+func containerSecurityContextRaw(sc *corev1.SecurityContext) map[string]any {
+	if sc == nil {
+		return nil
+	}
+	out := map[string]any{}
+	if sc.Privileged != nil {
+		out["privileged"] = *sc.Privileged
+	}
+	if sc.AllowPrivilegeEscalation != nil {
+		out["allowPrivilegeEscalation"] = *sc.AllowPrivilegeEscalation
+	}
+	if sc.RunAsNonRoot != nil {
+		out["runAsNonRoot"] = *sc.RunAsNonRoot
+	}
+	if sc.RunAsUser != nil {
+		out["runAsUser"] = int64(*sc.RunAsUser)
+	}
+	if sc.ReadOnlyRootFilesystem != nil {
+		out["readOnlyRootFilesystem"] = *sc.ReadOnlyRootFilesystem
+	}
+	if sc.Capabilities != nil {
+		caps := map[string]any{}
+		if len(sc.Capabilities.Add) > 0 {
+			caps["add"] = toAnySliceFromCaps(sc.Capabilities.Add)
+		}
+		if len(sc.Capabilities.Drop) > 0 {
+			caps["drop"] = toAnySliceFromCaps(sc.Capabilities.Drop)
+		}
+		if len(caps) > 0 {
+			out["capabilities"] = caps
+		}
+	}
+	return out
+}
+
+func toAnySliceFromCaps(in []corev1.Capability) []any {
+	out := make([]any, 0, len(in))
+	for _, v := range in {
+		out = append(out, string(v))
+	}
+	return out
+}
+
+func resourceRequirementsRaw(rr corev1.ResourceRequirements) map[string]any {
+	out := map[string]any{}
+	if len(rr.Requests) > 0 {
+		out["requests"] = resourceListRaw(rr.Requests)
+	}
+	if len(rr.Limits) > 0 {
+		out["limits"] = resourceListRaw(rr.Limits)
+	}
+	return out
+}
+
+func resourceListRaw(list corev1.ResourceList) map[string]any {
+	out := map[string]any{}
+	for name, qty := range list {
+		out[string(name)] = qty.String()
+	}
+	return out
 }
 
 func deploymentResource(d *appsv1.Deployment) manifest.Resource {
@@ -396,6 +758,44 @@ func cronJobResource(cj *batchv1.CronJob) manifest.Resource {
 	raw := map[string]any{"apiVersion": "batch/v1", "kind": "CronJob", "metadata": metaRaw(cj.ObjectMeta),
 		"spec": map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{"template": podTemplateRaw(cj.Spec.JobTemplate.Spec.Template)}}}}
 	return baseResource("batch/v1", "CronJob", cj.Namespace, cj.Name, cj.Labels, cj.Annotations, raw)
+}
+
+func networkPolicyResource(np *networkingv1.NetworkPolicy) manifest.Resource {
+	u := unstructuredMap(np)
+	raw := map[string]any{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": metaRaw(np.ObjectMeta)}
+	if spec, ok := u["spec"]; ok {
+		raw["spec"] = spec
+	}
+	return baseResource("networking.k8s.io/v1", "NetworkPolicy", np.Namespace, np.Name, np.Labels, np.Annotations, raw)
+}
+
+func roleResource(r *rbacv1.Role) manifest.Resource {
+	u := unstructuredMap(r)
+	raw := map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": metaRaw(r.ObjectMeta)}
+	if rules, ok := u["rules"]; ok {
+		raw["rules"] = rules
+	}
+	return baseResource("rbac.authorization.k8s.io/v1", "Role", r.Namespace, r.Name, r.Labels, r.Annotations, raw)
+}
+
+func roleBindingResource(rb *rbacv1.RoleBinding) manifest.Resource {
+	u := unstructuredMap(rb)
+	raw := map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": metaRaw(rb.ObjectMeta)}
+	if roleRef, ok := u["roleRef"]; ok {
+		raw["roleRef"] = roleRef
+	}
+	if subjects, ok := u["subjects"]; ok {
+		raw["subjects"] = subjects
+	}
+	return baseResource("rbac.authorization.k8s.io/v1", "RoleBinding", rb.Namespace, rb.Name, rb.Labels, rb.Annotations, raw)
+}
+
+func unstructuredMap(obj any) map[string]any {
+	u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return map[string]any{}
+	}
+	return u
 }
 
 func selectorRaw(sel *metav1.LabelSelector) map[string]any {

@@ -27,19 +27,38 @@ func (a *SelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.F
 	for _, svc := range services {
 		selector := serviceSelector(svc)
 		svcNS := namespaceFor(svc, input.Namespace)
-		if len(selector) == 0 {
+		svcType := serviceType(svc)
+		isExternalName := strings.EqualFold(svcType, "ExternalName")
+		isSelectorless := len(selector) == 0
+
+		findingsOut = append(findingsOut, serviceExposureFindings(svc, svcNS, svcType)...)
+
+		if isSelectorless {
+			severity := findings.SeverityMedium
+			status := findings.StatusConfirmed
+			desc := "Rendered Service has an empty or missing selector. Static analysis cannot determine intended backends from label selection."
+			rec := "Define an explicit spec.selector that matches intended workload pod template labels, or confirm service behavior is intentional."
+			if isExternalName {
+				severity = findings.SeverityLow
+				status = findings.StatusInferred
+				desc = "Service is ExternalName with no selector; this is often intentional, but it has no label-selected Pod backends."
+				rec = "Confirm ExternalName behavior is intentional. No Pod selector backend is expected."
+			}
 			findingsOut = append(findingsOut, findings.Finding{
 				RuleID: "HT-SVC-001", Title: "Service selector is empty or missing",
-				Severity: findings.SeverityMedium, Category: findings.CategoryNetwork, Source: "HelmTrace",
-				VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusConfirmed,
+				Severity: severity, Category: findings.CategoryNetwork, Source: "HelmTrace",
+				VerificationMethod: findings.VerificationStatic, VerificationStatus: status,
 				EvidenceSource: evidenceSource(svc), Resource: resourceRef(svc, ""),
-				Description:    "Rendered Service has an empty or missing selector. Static analysis cannot determine intended backends from label selection.",
-				Evidence:       fmt.Sprintf("service=%s namespace=%s selector=%s; live Pod/EndpointSlice verification not performed", manifestRef(svc), svcNS, formatSelector(selector)),
-				Recommendation: "Define an explicit spec.selector that matches intended workload pod template labels, or confirm service behavior is intentional.",
+				Description:    desc,
+				Evidence:       fmt.Sprintf("service=%s namespace=%s type=%s selector=%s; live Pod/EndpointSlice verification not performed", manifestRef(svc), svcNS, svcType, formatSelector(selector)),
+				Recommendation: rec,
 				Confidence:     findings.ConfidenceHigh,
 			})
+			// Selectorless non-ExternalName may be manually managed via Endpoints/EndpointSlice; do not claim no-match.
 			continue
 		}
+
+		// Manual endpoint check for selectorless handled above; for selected services we proceed.
 		matched := matchedWorkloadsForSelector(selector, svcNS, workloads, input.Namespace)
 		matchedRefs := workloadRefs(matched)
 
@@ -84,17 +103,21 @@ func (a *SelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.F
 			if len(shared) == 0 {
 				continue
 			}
-			// Report only when selectors overlap meaningfully (identical, subset, or one selector is broad and shared workload exists).
+			// Report when selectors overlap (subset/identical or non-subset overlap) and
+			// they match the same rendered workload pod templates in the same namespace.
 			if !selectorsOverlap(aSel, bSel) {
-				continue
+				// Non-subset overlap: report only with concrete shared workload evidence.
+				if !selectorsIntersect(aSel, bSel) {
+					continue
+				}
 			}
 			findingsOut = append(findingsOut, findings.Finding{
 				RuleID: "HT-SVC-004", Title: "Service selectors overlap across rendered workloads",
 				Severity: findings.SeverityLow, Category: findings.CategoryNetwork, Source: "HelmTrace",
 				VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusInferred,
 				EvidenceSource: evidenceSource(aSvc), Resource: resourceRef(aSvc, ""),
-				Description:    "Two rendered Services in the same namespace have overlapping selectors that match the same rendered workload pod templates. This may indicate selector overlap or potential unintended Service backend selection.",
-				Evidence:       fmt.Sprintf("serviceA=%s selectorA=%s serviceB=%s selectorB=%s namespace=%s sharedWorkloads=%s; live Pod/EndpointSlice verification not performed", manifestRef(aSvc), formatSelector(aSel), manifestRef(bSvc), formatSelector(bSel), aNS, strings.Join(shared, ", ")),
+				Description:    "Two rendered Services in the same namespace have overlapping selectors that match the same rendered workload pod templates. This may indicate selector overlap or potential unintended Service backend selection. Static manifest analysis only.",
+				Evidence:       fmt.Sprintf("serviceA=%s selectorA=%s serviceB=%s selectorB=%s namespace=%s sharedWorkloads=%s; overlapType=%s; live Pod/EndpointSlice verification not performed", manifestRef(aSvc), formatSelector(aSel), manifestRef(bSvc), formatSelector(bSel), aNS, strings.Join(shared, ", "), overlapType(aSel, bSel)),
 				Recommendation: "Ensure Service selectors are intentionally scoped and do not unintentionally overlap for the same workload labels.",
 				Confidence:     findings.ConfidenceMedium,
 			})
@@ -103,7 +126,7 @@ func (a *SelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.F
 
 	checks := []findings.CheckResult{
 		{Name: a.Name(), Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: fmt.Sprintf("analyzed %d rendered Services and %d rendered workload pod templates", len(services), len(workloads))},
-		{Name: "selector-live-backends", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "live Pod label matches and EndpointSlice backends not verified: no Kubernetes API access in static scan"},
+		{Name: "selector-live-backends", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "live Pod label matches and EndpointSlice backends not verified: no Kubernetes API access in static scan"},
 	}
 	return findingsOut, checks, nil
 }
@@ -130,6 +153,15 @@ func serviceSelector(svc manifest.Resource) map[string]string {
 		return nil
 	}
 	return stringMap(spec["selector"])
+}
+
+func serviceType(svc manifest.Resource) string {
+	spec, _ := svc.Raw["spec"].(map[string]any)
+	t := stringValue(spec["type"])
+	if t == "" {
+		return "ClusterIP"
+	}
+	return t
 }
 
 func matchedWorkloadsForSelector(selector map[string]string, svcNS string, workloads []podTemplate, defaultNS string) []podTemplate {
@@ -173,6 +205,30 @@ func selectorsOverlap(a, b map[string]string) bool {
 	return aSubsetB || bSubsetA
 }
 
+func selectorsIntersect(a, b map[string]string) bool {
+	for k, v := range a {
+		if bv, ok := b[k]; ok && bv != v {
+			return false
+		}
+	}
+	for k, v := range b {
+		if av, ok := a[k]; ok && av != v {
+			return false
+		}
+	}
+	return true
+}
+
+func overlapType(a, b map[string]string) string {
+	if selectorsOverlap(a, b) {
+		return "subset-or-identical"
+	}
+	if selectorsIntersect(a, b) {
+		return "non-subset-intersecting"
+	}
+	return "none"
+}
+
 func sharedWorkloadRefs(aSel, bSel map[string]string, workloads []podTemplate, ns, defaultNS string) []string {
 	var refs []string
 	for _, wl := range workloads {
@@ -186,4 +242,54 @@ func sharedWorkloadRefs(aSel, bSel map[string]string, workloads []podTemplate, n
 	}
 	sort.Strings(refs)
 	return refs
+}
+
+func serviceExposureFindings(svc manifest.Resource, svcNS, svcType string) []findings.Finding {
+	spec, _ := svc.Raw["spec"].(map[string]any)
+	selector := serviceSelector(svc)
+	var nodePorts []string
+	if ports, ok := spec["ports"].([]any); ok {
+		for _, p := range ports {
+			pm, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			if n := intValue(pm["nodePort"]); n > 0 {
+				nodePorts = append(nodePorts, fmt.Sprintf("%d", n))
+			}
+		}
+	}
+	sort.Strings(nodePorts)
+	externalIPs := stringSlice(spec["externalIPs"])
+	sort.Strings(externalIPs)
+
+	baseEvidence := fmt.Sprintf("service=%s namespace=%s type=%s selector=%s nodePorts=%s externalIPs=%s; actual external reachability not verified",
+		manifestRef(svc), svcNS, svcType, formatSelector(selector), formatList(nodePorts), formatList(externalIPs))
+
+	switch {
+	case strings.EqualFold(svcType, "NodePort"):
+		return []findings.Finding{{
+			RuleID: "HT-SVC-005", Title: "Service exposes workloads through NodePort",
+			Severity: findings.SeverityLow, Category: findings.CategoryNetwork, Source: "HelmTrace",
+			VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusConfirmed,
+			EvidenceSource: evidenceSource(svc), Resource: resourceRef(svc, ""),
+			Description:    "Rendered Service type NodePort exposes the selected workloads on every node IP. This is a static declaration; HelmTrace does not verify firewall rules, cloud networking, or actual reachability.",
+			Evidence:       baseEvidence,
+			Recommendation: "Prefer ClusterIP plus an explicit ingress/LoadBalancer path. If NodePort is required, restrict access with firewall rules and NetworkPolicy.",
+			Confidence:     findings.ConfidenceHigh,
+		}}
+	case strings.EqualFold(svcType, "LoadBalancer") || len(externalIPs) > 0:
+		return []findings.Finding{{
+			RuleID: "HT-SVC-006", Title: "Service is exposed through a load balancer or external IPs",
+			Severity: findings.SeverityMedium, Category: findings.CategoryNetwork, Source: "HelmTrace",
+			VerificationMethod: findings.VerificationStatic, VerificationStatus: findings.StatusConfirmed,
+			EvidenceSource: evidenceSource(svc), Resource: resourceRef(svc, ""),
+			Description:    "Rendered Service declares LoadBalancer type or externalIPs, which can make selected workloads reachable from outside the cluster. This is a static declaration; HelmTrace does not verify actual external reachability.",
+			Evidence:       baseEvidence,
+			Recommendation: "Confirm external exposure is intentional; use an internal load balancer, restrict source ranges, and add NetworkPolicy or ingress controls where appropriate.",
+			Confidence:     findings.ConfidenceHigh,
+		}}
+	default:
+		return nil
+	}
 }

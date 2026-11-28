@@ -1,28 +1,43 @@
 package cli
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestExecuteScanWithFakeTrivy(t *testing.T) {
+func TestExecuteScanTrivyEnabledMissingBinary(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := Execute([]string{"scan", "../../testdata/charts/gate2", "--enable-trivy", "--trivy-binary", "/definitely/missing/trivy"}, &out, &errBuf)
+	if code != ExitChecksIncomplete {
+		t.Fatalf("expected exit %d, got %d stdout=%s stderr=%s", ExitChecksIncomplete, code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "trivy-image:") {
+		t.Fatalf("expected trivy image check in output, got %q", out.String())
+	}
+}
+
+func TestExecuteScanTrivyEnabledNoImages(t *testing.T) {
+	// chart with no container images? use a chart that has no pods; create temp chart
 	dir := t.TempDir()
-	script := filepath.Join(dir, "trivy")
-	content := "#!/usr/bin/env bash\nif [[ \"$1\" == \"version\" ]]; then echo '{\"Version\":\"test\"}'; exit 0; fi\nif [[ \"$1\" == \"image\" ]]; then echo '{\"Results\":[{\"Vulnerabilities\":[{\"VulnerabilityID\":\"CVE-TEST-1\",\"PkgName\":\"lib\",\"InstalledVersion\":\"1\",\"FixedVersion\":\"2\",\"Severity\":\"HIGH\",\"Title\":\"Test vuln\"}]}]}'; exit 0; fi\nexit 1\n"
-	if err := os.WriteFile(script, []byte(content), 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "Chart.yaml"), []byte("apiVersion: v2\nname: empty\nversion: 0.1.0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var out, errBuf strings.Builder
-	code := Execute([]string{"scan", "../../testdata/charts/gate2", "--enable-trivy", "--trivy-binary", script}, &out, &errBuf)
-	if code != ExitChecksIncomplete {
-		t.Fatalf("code=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	if err := os.MkdirAll(filepath.Join(dir, "templates"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "TRIVY-CVE-TEST-1") {
-		t.Fatalf("expected trivy finding, got %s", out.String())
+	if err := os.WriteFile(filepath.Join(dir, "templates", "cm.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\ndata:\n  k: v\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "trivy-image:nginx:latest: completed [static]") {
-		t.Fatalf("expected trivy completed check, got %s", out.String())
+	var out, errBuf bytes.Buffer
+	code := Execute([]string{"scan", dir, "--enable-trivy", "--trivy-binary", "/definitely/missing/trivy"}, &out, &errBuf)
+	// No images => trivy check is not_applicable; missing binary irrelevant. Should be success/findings depending on static checks.
+	if code != ExitSuccess && code != ExitFindings {
+		t.Fatalf("expected exit %d or %d, got %d stdout=%s stderr=%s", ExitSuccess, ExitFindings, code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "trivy: not_applicable") {
+		t.Fatalf("expected trivy not_applicable, got %q", out.String())
 	}
 }

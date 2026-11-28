@@ -1,0 +1,4 @@
+apiVersion: v2
+name: rendering-failure
+description: Fixture chart whose template requires a missing value
+version: 0.1.0

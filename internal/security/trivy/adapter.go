@@ -5,9 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/helmtrace/helmtrace/internal/findings"
 )
@@ -90,19 +91,15 @@ func (a *Adapter) run(ctx context.Context, args ...string) ([]byte, []byte, erro
 
 func classifyTrivyError(err error, stderr []byte) findings.CheckStatus {
 	msg := strings.ToLower(string(stderr))
-	if strings.Contains(msg, "no such file") || strings.Contains(msg, "executable file not found") || strings.Contains(msg, "not found") && strings.Contains(msg, "trivy") {
+	if strings.Contains(msg, "db") || strings.Contains(msg, "database") || strings.Contains(msg, "cache") || strings.Contains(msg, "download") {
+		return findings.CheckFailed
+	}
+	if strings.Contains(msg, "executable file not found") || (strings.Contains(msg, "not found") && strings.Contains(msg, "trivy")) {
 		return findings.CheckSkipped
 	}
-	if strings.Contains(msg, "unauthorized") || strings.Contains(msg, "forbidden") || strings.Contains(msg, "authentication required") {
-		return findings.CheckFailed
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "executable file not found") {
+		return findings.CheckSkipped
 	}
-	if ctxErr := err; ctxErr != nil && strings.Contains(strings.ToLower(ctxErr.Error()), "deadline") {
-		return findings.CheckFailed
-	}
-	if strings.Contains(msg, "db") && (strings.Contains(msg, "download") || strings.Contains(msg, "update") || strings.Contains(msg, "no such file")) {
-		return findings.CheckFailed
-	}
-	_ = err
 	return findings.CheckFailed
 }
 
@@ -111,12 +108,10 @@ func trivyReason(status findings.CheckStatus, stderr []byte) string {
 	switch {
 	case status == findings.CheckSkipped:
 		return "trivy scanner unavailable or skipped"
-	case strings.Contains(msg, "db"):
-		return "trivy database unavailable; scanner did not silently download DB"
-	case strings.Contains(msg, "manifest unknown") || strings.Contains(msg, "not found"):
-		return "trivy failed to scan image"
+	case strings.Contains(msg, "db") || strings.Contains(msg, "database") || strings.Contains(msg, "cache") || strings.Contains(msg, "download"):
+		return "trivy database/cache unavailable; HelmTrace did not silently download DB. Provide a pre-populated Trivy cache or run Trivy manually per policy."
 	default:
-		return "trivy scan failed"
+		return "trivy scan failed: " + sanitize(string(stderr))
 	}
 }
 
@@ -227,5 +222,23 @@ func fixedRec(fixed string) string {
 	return "Upgrade to fixed version: " + fixed
 }
 
-// Ensure adapter can be used with context deadlines.
-var _ = time.Second
+// CacheStatus reports whether a local Trivy database cache appears present.
+// It is a read-only filesystem check: no update or download is performed.
+// The directory is TRIVY_CACHE_DIR when set, otherwise the platform user cache
+// directory joined with "trivy" (Trivy's own default).
+func (a *Adapter) CacheStatus() (dir string, dbPresent bool) {
+	dir = strings.TrimSpace(os.Getenv("TRIVY_CACHE_DIR"))
+	if dir == "" {
+		base, err := os.UserCacheDir()
+		if err != nil {
+			return "", false
+		}
+		dir = filepath.Join(base, "trivy")
+	}
+	for _, rel := range []string{"db/trivy.db", "db/metadata.json"} {
+		if info, err := os.Stat(filepath.Join(dir, rel)); err == nil && !info.IsDir() {
+			return dir, true
+		}
+	}
+	return dir, false
+}

@@ -29,7 +29,7 @@ func (r AnalysisResult) Summarize() Summary {
 	return s
 }
 
-// CheckCounts returns completed, skipped, failed counts.
+// CheckCounts returns completed, skipped, failed, notApplicable counts.
 func (r AnalysisResult) CheckCounts() (completed, skipped, failed int) {
 	for _, c := range r.Checks {
 		switch c.Status {
@@ -39,6 +39,8 @@ func (r AnalysisResult) CheckCounts() (completed, skipped, failed int) {
 			skipped++
 		case CheckFailed:
 			failed++
+		case CheckNotApplicable:
+			// not counted as skipped/failed; callers can derive from total.
 		}
 	}
 	return

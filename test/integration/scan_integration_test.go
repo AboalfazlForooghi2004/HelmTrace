@@ -11,8 +11,8 @@ import (
 func TestScanIntegration_Gate2Fixture(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	code := cli.Execute([]string{"scan", "../../testdata/charts/gate2", "-n", "gate2"}, &out, &errBuf)
-	if code != cli.ExitChecksIncomplete {
-		t.Fatalf("expected exit %d got %d stdout=%s stderr=%s", cli.ExitChecksIncomplete, code, out.String(), errBuf.String())
+	if code != cli.ExitFindings {
+		t.Fatalf("expected exit %d got %d stdout=%s stderr=%s", cli.ExitFindings, code, out.String(), errBuf.String())
 	}
 	stdout := out.String()
 	for _, want := range []string{
@@ -20,7 +20,7 @@ func TestScanIntegration_Gate2Fixture(t *testing.T) {
 		"HT-SVC-002", "HT-PORT-001",
 		"kubernetes-api-live-state: skipped [kubernetes-api]",
 		"runtime-observation: skipped [runtime]",
-		"INCOMPLETE",
+		"COMPLETED WITH FINDINGS",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("missing %q in stdout:\n%s", want, stdout)

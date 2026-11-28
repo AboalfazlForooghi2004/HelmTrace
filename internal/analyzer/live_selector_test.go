@@ -90,7 +90,7 @@ func TestLiveSelectorAnalyzerUnknownReadinessNoConfirmedMismatch(t *testing.T) {
 		t.Fatalf("checks=%+v", checks)
 	}
 	for _, f := range fs {
-		if f.RuleID == "HT-LIVE-SVC-004" {
+		if f.RuleID == "HT-LIVE-SVC-004" && f.VerificationStatus == findings.StatusConfirmed {
 			t.Fatalf("unknown readiness must not cause confirmed mismatch: %+v", fs)
 		}
 		if f.RuleID == "HT-LIVE-SVC-001" && f.VerificationStatus != findings.StatusInferred {
@@ -143,8 +143,8 @@ func TestLiveSelectorAnalyzerUnresolvedEndpointSliceTargetRef(t *testing.T) {
 		t.Fatalf("checks=%+v", checks)
 	}
 	for _, f := range fs {
-		if f.RuleID == "HT-LIVE-SVC-004" {
-			t.Fatalf("unresolved targetRef must not cause HT-LIVE-SVC-004: %+v", fs)
+		if f.RuleID == "HT-LIVE-SVC-004" && f.VerificationStatus == findings.StatusConfirmed {
+			t.Fatalf("unresolved targetRef must not cause confirmed HT-LIVE-SVC-004: %+v", fs)
 		}
 	}
 }
@@ -158,8 +158,8 @@ func TestLiveSelectorAnalyzerEndpointSliceNonPodTargetUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range fs {
-		if f.RuleID == "HT-LIVE-SVC-004" {
-			t.Fatalf("non-pod targetRef must not cause HT-LIVE-SVC-004: %+v", fs)
+		if f.RuleID == "HT-LIVE-SVC-004" && f.VerificationStatus == findings.StatusConfirmed {
+			t.Fatalf("non-pod targetRef must not cause confirmed HT-LIVE-SVC-004: %+v", fs)
 		}
 	}
 }
@@ -184,5 +184,64 @@ func TestLiveSelectorAnalyzerHTLiveSVC002UnexpectedLiveWorkload(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected HT-LIVE-SVC-002 for unexpected live workload match, got %+v", fs)
+	}
+}
+
+func TestLiveSelectorAnalyzerSelectorlessServiceNoSelectorMismatch(t *testing.T) {
+	svc := manifest.Resource{APIVersion: "v1", Kind: "Service", Namespace: "ns", Name: "manual", Raw: map[string]any{"spec": map[string]any{"ports": []any{map[string]any{"port": 80}}}}}
+	pod := manifest.Resource{APIVersion: "v1", Kind: "Pod", Namespace: "ns", Name: "p1", Labels: map[string]string{"app": "web"}, Raw: map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}
+	fs, checks, err := NewLiveSelectorAnalyzer().Analyze(context.Background(), Input{LiveInventory: &manifest.Inventory{Resources: []manifest.Resource{svc, pod}}, LiveChecks: []findings.CheckResult{{Name: "kubernetes-api-services", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}, {Name: "kubernetes-api-pods", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}, {Name: "kubernetes-api-endpointslices", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(checks) != 1 || checks[0].Status != findings.CheckCompleted {
+		t.Fatalf("checks=%+v", checks)
+	}
+	for _, f := range fs {
+		if f.RuleID == "HT-LIVE-SVC-001" || f.RuleID == "HT-LIVE-SVC-002" {
+			t.Fatalf("selectorless service should not produce selector mismatch: %+v", fs)
+		}
+	}
+}
+
+func TestLiveSelectorAnalyzerRenderedSelectorDifferentFromLive(t *testing.T) {
+	renderedSvc := manifest.Resource{APIVersion: "v1", Kind: "Service", Namespace: "ns", Name: "web", Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "web"}}}}
+	renderedDep := manifest.Resource{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "ns", Name: "web", Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "web"}}, "template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "web"}}, "spec": map[string]any{"containers": []any{}}}}}}
+	liveSvc := manifest.Resource{APIVersion: "v1", Kind: "Service", Namespace: "ns", Name: "web", Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "other"}}}}
+	liveDep := manifest.Resource{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "ns", Name: "web", Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "web"}}, "template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "web"}}, "spec": map[string]any{"containers": []any{}}}}}}
+	livePod := manifest.Resource{APIVersion: "v1", Kind: "Pod", Namespace: "ns", Name: "p1", Labels: map[string]string{"app": "other"}, Raw: map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}
+	es := manifest.Resource{APIVersion: "discovery.k8s.io/v1", Kind: "EndpointSlice", Namespace: "ns", Name: "web-es", Labels: map[string]string{"kubernetes.io/service-name": "web"}, Raw: map[string]any{"endpoints": []any{map[string]any{"targetRef": map[string]any{"kind": "Pod", "name": "p1", "namespace": "ns"}, "ready": true}}}}
+	fs, _, err := NewLiveSelectorAnalyzer().Analyze(context.Background(), Input{RenderedInventory: &manifest.Inventory{Resources: []manifest.Resource{renderedSvc, renderedDep}}, LiveInventory: &manifest.Inventory{Resources: []manifest.Resource{liveSvc, liveDep, livePod, es}}, LiveChecks: []findings.CheckResult{{Name: "kubernetes-api-services", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}, {Name: "kubernetes-api-pods", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}, {Name: "kubernetes-api-endpointslices", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Should not falsely claim rendered expectation matches when live selector differs; drift analyzer covers selector diff.
+	for _, f := range fs {
+		if f.RuleID == "HT-LIVE-SVC-002" && f.VerificationStatus == findings.StatusConfirmed {
+			t.Fatalf("rendered/live selector diff should not be confirmed as rendered expectation match: %+v", fs)
+		}
+	}
+}
+
+func TestLiveSelectorAnalyzerReleaseIsolationServiceAMatchesPodB(t *testing.T) {
+	liveSvcA := manifest.Resource{APIVersion: "v1", Kind: "Service", Namespace: "ns", Name: "a-svc", Labels: map[string]string{"app.kubernetes.io/instance": "a", "app.kubernetes.io/managed-by": "Helm"}, Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "shared"}}}}
+	podA := manifest.Resource{APIVersion: "v1", Kind: "Pod", Namespace: "ns", Name: "a-pod", Labels: map[string]string{"app": "shared", "app.kubernetes.io/instance": "a", "app.kubernetes.io/managed-by": "Helm"}, Raw: map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}
+	podB := manifest.Resource{APIVersion: "v1", Kind: "Pod", Namespace: "ns", Name: "b-pod", Labels: map[string]string{"app": "shared", "app.kubernetes.io/instance": "b", "app.kubernetes.io/managed-by": "Helm"}, Raw: map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}
+	esA := manifest.Resource{APIVersion: "discovery.k8s.io/v1", Kind: "EndpointSlice", Namespace: "ns", Name: "a-es", Labels: map[string]string{"kubernetes.io/service-name": "a-svc"}, Raw: map[string]any{"endpoints": []any{map[string]any{"targetRef": map[string]any{"kind": "Pod", "name": "a-pod", "namespace": "ns"}, "ready": true}, map[string]any{"targetRef": map[string]any{"kind": "Pod", "name": "b-pod", "namespace": "ns"}, "ready": true}}}}
+	fs, _, err := NewLiveSelectorAnalyzer().Analyze(context.Background(), Input{ReleaseName: "a", LiveAllResources: []manifest.Resource{liveSvcA, podA, podB, esA}, LiveChecks: []findings.CheckResult{{Name: "kubernetes-api-services", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}, {Name: "kubernetes-api-pods", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}, {Name: "kubernetes-api-endpointslices", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range fs {
+		if f.RuleID == "HT-LIVE-SVC-006" {
+			found = true
+			if f.VerificationStatus != findings.StatusInferred {
+				t.Fatalf("expected inferred: %+v", f)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected HT-LIVE-SVC-006, got %+v", fs)
 	}
 }

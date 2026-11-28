@@ -2,6 +2,7 @@ package trivy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/helmtrace/helmtrace/internal/analyzer"
@@ -10,15 +11,25 @@ import (
 	"github.com/helmtrace/helmtrace/internal/security"
 )
 
-// Scan implements security.Scanner by scanning images discovered in rendered manifests.
-// It expects RenderedPath to be empty; callers should provide images via Inventory in future.
-// For CLI adapter compatibility, Scan is a best-effort placeholder returning skipped when no images.
+// Scan implements security.Scanner by scanning the image references supplied in
+// ScanInput.Images. Findings from successful scans are returned; if any image
+// could not be scanned (unavailable binary, database/cache failure, parse
+// error) the per-image failures are returned as a joined error so callers can
+// report an incomplete scan instead of a clean result.
 func (a *Adapter) Scan(ctx context.Context, input security.ScanInput) ([]findings.Finding, error) {
-	// Best-effort: scan is image-based; without manifest content we cannot extract images.
-	// CLI scan path uses ScanImage directly with extracted images.
-	_ = ctx
-	_ = input
-	return nil, fmt.Errorf("trivy adapter requires image list; use ScanImage with rendered inventory images")
+	var all []findings.Finding
+	var failures []error
+	for _, img := range input.Images {
+		fs, check := a.ScanImage(ctx, img)
+		all = append(all, fs...)
+		if check.Status != findings.CheckCompleted {
+			failures = append(failures, fmt.Errorf("image %s: %s: %s", img, check.Status, check.Reason))
+		}
+	}
+	if len(failures) > 0 {
+		return all, errors.Join(failures...)
+	}
+	return all, nil
 }
 
 // ScanInventoryImages scans all images from an inventory.

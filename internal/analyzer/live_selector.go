@@ -17,7 +17,7 @@ func NewLiveSelectorAnalyzer() *LiveSelectorAnalyzer { return &LiveSelectorAnaly
 func (a *LiveSelectorAnalyzer) Name() string { return "live-selector-analysis" }
 
 func (a *LiveSelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.Finding, []findings.CheckResult, error) {
-	if input.LiveInventory == nil {
+	if input.LiveInventory == nil && len(input.LiveAllResources) == 0 {
 		return nil, []findings.CheckResult{{Name: a.Name(), Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "live selector analysis not performed: no live inventory"}}, nil
 	}
 	podStatus, podKnown := collectionStatusForKind(input.LiveChecks, "Pod")
@@ -28,17 +28,27 @@ func (a *LiveSelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findin
 		return nil, []findings.CheckResult{{Name: a.Name(), Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: reason}}, nil
 	}
 
+	allLive := input.LiveAllResources
+	if len(allLive) == 0 && input.LiveInventory != nil {
+		allLive = input.LiveInventory.Resources
+	}
 	renderedServices, renderedWorkloads := collectSelectorResources(nilSafeResources(input.RenderedInventory))
-	liveServices, liveWorkloads := collectSelectorResources(input.LiveInventory.Resources)
-	livePods := collectLivePods(input.LiveInventory.Resources)
-	endpointSlices := collectEndpointSlices(input.LiveInventory.Resources)
+	allLiveServices, allLiveWorkloads := collectSelectorResources(allLive)
+	livePods := collectLivePods(allLive)
+	endpointSlices := collectEndpointSlices(allLive)
 
 	if !svcKnown || svcStatus != findings.CheckCompleted {
 		reason := fmt.Sprintf("live selector analysis incomplete: services=%s", statusOrUnknown(svcKnown, svcStatus))
-		if len(liveServices) == 0 && len(renderedServices) > 0 {
+		if len(allLiveServices) == 0 && len(renderedServices) > 0 {
 			reason += "; rendered Services available as declared intent only, live service verification incomplete"
 		}
 		return nil, []findings.CheckResult{{Name: a.Name(), Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: reason}}, nil
+	}
+
+	// Determine which live services are in scope for release-scoped analysis.
+	liveServices := allLiveServices
+	if strings.TrimSpace(input.ReleaseName) != "" {
+		liveServices = filterServicesForRelease(allLiveServices, input.ReleaseName)
 	}
 
 	liveSvcByKey := map[string]manifest.Resource{}
@@ -50,9 +60,13 @@ func (a *LiveSelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findin
 	for _, liveSvc := range liveServices {
 		sel := serviceSelectorSpec(liveSvc)
 		ns := namespaceFor(liveSvc, input.Namespace)
+		svcType := serviceTypeFromRaw(liveSvc)
 		if len(sel) == 0 {
+			// Selectorless/ExternalName services: do not emit selector-mismatch findings based on label selection.
+			// If manually managed EndpointSlices exist, they are not selector-based backends.
 			continue
 		}
+		_ = svcType
 		renderedSvc, hasRendered := findMatchingRenderedService(liveSvc, renderedServices)
 		expectedWorkloads := []string{}
 		if hasRendered {
@@ -70,57 +84,78 @@ func (a *LiveSelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findin
 		}
 		matchedReadyPods := filterReadyPods(matchedPods)
 		unknownReadiness := hasUnknownReadiness(matchedPods)
-		matchedLiveWorkloads, ok := matchedWorkloadNamesSpec(sel, ns, liveWorkloads, input.Namespace)
+		matchedLiveWorkloads, ok := matchedWorkloadNamesSpec(sel, ns, allLiveWorkloads, input.Namespace)
 		if !ok {
 			continue
 		}
+		esForSvc := endpointSlicesForService(liveSvc.Name, ns, endpointSlices)
 
 		if len(matchedReadyPods) == 0 {
 			if unknownReadiness {
 				out = append(out, liveFinding("HT-LIVE-SVC-001", "Service selector matches Pods with unknown readiness", findings.SeverityLow, liveSvc, findings.StatusInferred,
-					fmt.Sprintf("service=%s namespace=%s selector=%s matchedReadyPods=[] matchedPods=%s unknownReadiness=true", manifestRef(liveSvc), ns, formatSelectorSpec(sel), strings.Join(podNames(matchedPods), ",")),
+					fmt.Sprintf("service=%s namespace=%s selector=%s matchedReadyPods=[] matchedPods=%s unknownReadiness=true endpointSlices=%d", manifestRef(liveSvc), ns, formatSelectorSpec(sel), strings.Join(podNames(matchedPods), ","), len(esForSvc)),
 					"Pod readiness is unknown; verify pod conditions before concluding no ready backends exist."))
 			} else {
 				out = append(out, liveFinding("HT-LIVE-SVC-001", "Service selector matches no ready live Pods", findings.SeverityMedium, liveSvc, findings.StatusConfirmed,
-					fmt.Sprintf("service=%s namespace=%s selector=%s matchedReadyPods=[] matchedPods=%s; endpointSlices checked", manifestRef(liveSvc), ns, formatSelectorSpec(sel), strings.Join(podNames(matchedPods), ",")),
+					fmt.Sprintf("service=%s namespace=%s selector=%s matchedReadyPods=[] matchedPods=%s endpointSlices=%d", manifestRef(liveSvc), ns, formatSelectorSpec(sel), strings.Join(podNames(matchedPods), ","), len(esForSvc)),
 					"Verify Service selector labels and workload pod readiness/labels in the live cluster. This is a live Kubernetes API observation."))
 			}
 		}
 
 		if hasRendered && !sameStringSet(expectedWorkloads, matchedLiveWorkloads) {
-			// Compare rendered selector intent vs live matches/workload identities (Section 2.1).
-			// Emit only when there is concrete live match evidence or an expected rendered workload is missing from live matches.
-			hasUnexpectedLive := false
-			for _, lw := range matchedLiveWorkloads {
-				if !containsString(expectedWorkloads, lw) {
-					hasUnexpectedLive = true
-					break
+			renderedSel := serviceSelectorSpec(renderedSvc)
+			// Only compare rendered expectation when live selector matches rendered selector; selector drift is handled by drift analyzer.
+			if selectorSpecsEqual(renderedSel, sel) {
+				hasUnexpectedLive := false
+				for _, lw := range matchedLiveWorkloads {
+					if !containsString(expectedWorkloads, lw) {
+						hasUnexpectedLive = true
+						break
+					}
+				}
+				missingExpectedLive := false
+				for _, ew := range expectedWorkloads {
+					if !containsString(matchedLiveWorkloads, ew) {
+						missingExpectedLive = true
+						break
+					}
+				}
+				if hasUnexpectedLive || (missingExpectedLive && len(matchedLiveWorkloads) > 0) {
+					out = append(out, liveFinding("HT-LIVE-SVC-002", "Live Pod/workload matches differ from rendered expectations", findings.SeverityMedium, liveSvc, findings.StatusInferred,
+						fmt.Sprintf("service=%s namespace=%s renderedSelector=%s liveSelector=%s expectedRenderedWorkloads=%s matchedLiveWorkloads=%s matchedReadyPods=%s", manifestRef(liveSvc), ns, formatSelectorSpec(renderedSel), formatSelectorSpec(sel), strings.Join(expectedWorkloads, ","), strings.Join(matchedLiveWorkloads, ","), strings.Join(podNames(matchedReadyPods), ",")),
+						"Review selector intent and live workload labels. This indicates potential unintended Service backend selection, not confirmed exploitation."))
 				}
 			}
-			missingExpectedLive := false
-			for _, ew := range expectedWorkloads {
-				if !containsString(matchedLiveWorkloads, ew) {
-					missingExpectedLive = true
-					break
-				}
-			}
-			if hasUnexpectedLive || (missingExpectedLive && len(matchedLiveWorkloads) > 0) {
-				out = append(out, liveFinding("HT-LIVE-SVC-002", "Live Pod/workload matches differ from rendered expectations", findings.SeverityMedium, liveSvc, findings.StatusInferred,
-					fmt.Sprintf("service=%s namespace=%s selector=%s expectedRenderedWorkloads=%s matchedLiveWorkloads=%s matchedReadyPods=%s", manifestRef(liveSvc), ns, formatSelectorSpec(sel), strings.Join(expectedWorkloads, ","), strings.Join(matchedLiveWorkloads, ","), strings.Join(podNames(matchedReadyPods), ",")),
-					"Review selector intent and live workload labels. This indicates potential unintended Service backend selection, not confirmed exploitation."))
-			}
-			_ = renderedSvc
 		}
 
-		esForSvc := endpointSlicesForService(liveSvc.Name, ns, endpointSlices)
+		// Release isolation: Service in release A should not silently select Pods owned by release B.
+		if strings.TrimSpace(input.ReleaseName) != "" {
+			unexpectedPods, unknownOwnershipPods := unexpectedReleasePods(matchedReadyPods, input.ReleaseName)
+			if len(unexpectedPods) > 0 {
+				out = append(out, liveFinding("HT-LIVE-SVC-006", "Service selector matches Pods outside requested release ownership", findings.SeverityHigh, liveSvc, findings.StatusInferred,
+					fmt.Sprintf("service=%s namespace=%s release=%s selector=%s unexpectedPods=%s ownershipEvidence=strong-conflict", manifestRef(liveSvc), ns, input.ReleaseName, formatSelectorSpec(sel), strings.Join(unexpectedPods, ",")),
+					"Ensure Service selectors are release-scoped. A Service matching Pods from another release may indicate unintended backend selection; confirm Pod ownership metadata and selector labels."))
+			}
+			if len(unknownOwnershipPods) > 0 {
+				out = append(out, liveFinding("HT-LIVE-SVC-007", "Service selector matches Pods with unknown release ownership", findings.SeverityLow, liveSvc, findings.StatusInferred,
+					fmt.Sprintf("service=%s namespace=%s release=%s selector=%s unknownOwnershipPods=%s ownershipEvidence=absent-or-inconclusive", manifestRef(liveSvc), ns, input.ReleaseName, formatSelectorSpec(sel), strings.Join(unknownOwnershipPods, ",")),
+					"Confirm whether these Pods belong to the requested release. HelmTrace could not determine ownership from Helm labels/annotations, so it does not claim the Pods belong to another release."))
+			}
+		}
+
 		if len(esForSvc) == 0 {
-			out = append(out, liveFinding("HT-LIVE-SVC-003", "No EndpointSlices observed for Service selector match", findings.SeverityLow, liveSvc, findings.StatusConfirmed,
-				fmt.Sprintf("service=%s namespace=%s selector=%s matchedReadyPods=%s endpointSlices=[]", manifestRef(liveSvc), ns, formatSelectorSpec(sel), strings.Join(podNames(matchedReadyPods), ",")),
-				"Confirm Service endpoints are populated as expected. Missing EndpointSlices can indicate no ready backends or configuration issues."))
+			if len(matchedReadyPods) > 0 {
+				out = append(out, liveFinding("HT-LIVE-SVC-003", "No EndpointSlices observed for Service selector match", findings.SeverityLow, liveSvc, findings.StatusInferred,
+					fmt.Sprintf("service=%s namespace=%s selector=%s matchedReadyPods=%s endpointSlices=[]", manifestRef(liveSvc), ns, formatSelectorSpec(sel), strings.Join(podNames(matchedReadyPods), ",")),
+					"Confirm Service endpoints are populated as expected. Missing EndpointSlices can indicate manual endpoints, collection/labeling limitations, or transient state."))
+			}
 			continue
 		}
-		esBackends, hasUnresolved := endpointSliceBackends(esForSvc)
+		esBackends, hasUnresolved, unresolvedRefs := endpointSliceBackends(esForSvc)
 		if hasUnresolved || unknownReadiness {
+			out = append(out, liveFinding("HT-LIVE-SVC-004", "EndpointSlice backend comparison inconclusive", findings.SeverityLow, liveSvc, findings.StatusInferred,
+				fmt.Sprintf("service=%s namespace=%s selector=%s matchedReadyPods=%s endpointSlices=%d unresolvedTargetRefs=%s unknownReadiness=%t", manifestRef(liveSvc), ns, formatSelectorSpec(sel), strings.Join(podNames(matchedReadyPods), ","), len(esForSvc), strings.Join(unresolvedRefs, ","), unknownReadiness),
+				"EndpointSlice targetRefs or Pod readiness could not be fully resolved; HelmTrace did not confirm a backend mismatch."))
 			continue
 		}
 		podSet := map[string]bool{}
@@ -147,9 +182,105 @@ func (a *LiveSelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findin
 		}
 	}
 
-	checks := []findings.CheckResult{{Name: a.Name(), Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI, Reason: fmt.Sprintf("analyzed %d live Services, %d live Pods, %d EndpointSlices", len(liveServices), len(livePods), len(endpointSlices))}}
+	checks := []findings.CheckResult{{Name: a.Name(), Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI, Reason: fmt.Sprintf("analyzed %d live Services, %d live Pods, %d EndpointSlices (namespace-wide before release scoping)", len(liveServices), len(livePods), len(endpointSlices))}}
 	_ = liveSvcByKey
 	return out, checks, nil
+}
+
+func filterServicesForRelease(services []manifest.Resource, releaseName string) []manifest.Resource {
+	out := make([]manifest.Resource, 0, len(services))
+	for _, svc := range services {
+		own := svc.Ownership
+		if own == nil {
+			o := kubernetesReleaseOwnership(svc, releaseName)
+			own = &o
+		}
+		if own.Confidence == manifest.OwnershipStrong {
+			out = append(out, svc)
+		}
+	}
+	return out
+}
+
+func kubernetesReleaseOwnership(r manifest.Resource, releaseName string) manifest.Ownership {
+	// lightweight mirror of collector ownership rules to avoid import cycle; keep conservative.
+	releaseName = strings.TrimSpace(releaseName)
+	own := manifest.Ownership{Release: releaseName, Confidence: manifest.OwnershipUnknown}
+	if releaseName == "" {
+		own.Confidence = manifest.OwnershipNone
+		return own
+	}
+	managedBy, hasManaged := r.Labels["app.kubernetes.io/managed-by"]
+	instance, hasInstance := r.Labels["app.kubernetes.io/instance"]
+	annRelease, hasAnnRelease := r.Annotations["meta.helm.sh/release-name"]
+	annNS, hasAnnNS := r.Annotations["meta.helm.sh/release-namespace"]
+	legacy, hasLegacy := r.Labels["release"]
+	strongMatch, strongConflict := false, false
+	if hasInstance {
+		if instance == releaseName {
+			if !hasManaged || strings.EqualFold(managedBy, "Helm") {
+				strongMatch = true
+			} else {
+				strongConflict = true
+			}
+		} else if !hasManaged || strings.EqualFold(managedBy, "Helm") {
+			strongConflict = true
+		}
+	}
+	if hasAnnRelease {
+		if annRelease == releaseName {
+			if !hasAnnNS || r.Namespace == "" || annNS == r.Namespace {
+				strongMatch = true
+			} else {
+				strongConflict = true
+			}
+		} else {
+			strongConflict = true
+		}
+	}
+	if hasLegacy {
+		if legacy == releaseName {
+			if !hasManaged || strings.EqualFold(managedBy, "Helm") {
+				strongMatch = true
+			}
+		} else if !hasManaged || strings.EqualFold(managedBy, "Helm") {
+			strongConflict = true
+		}
+	}
+	if strongMatch && !strongConflict {
+		own.Confidence = manifest.OwnershipStrong
+		return own
+	}
+	if strongConflict {
+		own.Confidence = manifest.OwnershipNone
+		return own
+	}
+	own.Confidence = manifest.OwnershipUnknown
+	return own
+}
+
+func unexpectedReleasePods(pods []livePod, releaseName string) (unexpected, unknown []string) {
+	for _, p := range pods {
+		own := kubernetesReleaseOwnershipFromLabels(p.Labels, p.Annotations, p.Namespace, releaseName)
+		switch own.Confidence {
+		case manifest.OwnershipNone:
+			unexpected = append(unexpected, p.Namespace+"/"+p.Name)
+		case manifest.OwnershipUnknown:
+			unknown = append(unknown, p.Namespace+"/"+p.Name)
+		}
+	}
+	sort.Strings(unexpected)
+	sort.Strings(unknown)
+	return unexpected, unknown
+}
+
+func kubernetesReleaseOwnershipFromLabels(labels, annotations map[string]string, namespace, releaseName string) manifest.Ownership {
+	r := manifest.Resource{Namespace: namespace, Labels: labels, Annotations: annotations}
+	return kubernetesReleaseOwnership(r, releaseName)
+}
+
+func selectorSpecsEqual(a, b map[string]any) bool {
+	return formatSelectorSpec(a) == formatSelectorSpec(b)
 }
 
 func statusOrUnknown(known bool, status findings.CheckStatus) string {
@@ -176,6 +307,7 @@ func liveFinding(ruleID, title string, sev findings.Severity, r manifest.Resourc
 type livePod struct {
 	Namespace, Name string
 	Labels          map[string]string
+	Annotations     map[string]string
 	Ready           *bool
 }
 
@@ -201,7 +333,7 @@ func collectLivePods(resources []manifest.Resource) []livePod {
 				}
 			}
 		}
-		out = append(out, livePod{Namespace: r.Namespace, Name: r.Name, Labels: r.Labels, Ready: ready})
+		out = append(out, livePod{Namespace: r.Namespace, Name: r.Name, Labels: r.Labels, Annotations: r.Annotations, Ready: ready})
 	}
 	return out
 }
@@ -286,18 +418,53 @@ func serviceSelectorSpec(r manifest.Resource) map[string]any {
 	}
 	sel, _ := spec["selector"].(map[string]any)
 	if len(sel) > 0 {
-		return sel
+		return normalizeSelectorSpec(sel)
 	}
-	// fallback for old map[string]string converted to any
 	strSel := stringMap(spec["selector"])
 	if len(strSel) == 0 {
 		return nil
 	}
-	out := make(map[string]any, len(strSel))
+	out := map[string]any{"matchLabels": map[string]any{}}
+	ml := out["matchLabels"].(map[string]any)
 	for k, v := range strSel {
-		out[k] = v
+		ml[k] = v
 	}
-	return map[string]any{"matchLabels": out}
+	return out
+}
+
+func normalizeSelectorSpec(sel map[string]any) map[string]any {
+	out := map[string]any{}
+	if ml := stringMap(sel["matchLabels"]); len(ml) > 0 {
+		mlAny := map[string]any{}
+		for k, v := range ml {
+			mlAny[k] = v
+		}
+		out["matchLabels"] = mlAny
+	}
+	if exprs, ok := sel["matchExpressions"].([]any); ok && len(exprs) > 0 {
+		out["matchExpressions"] = exprs
+	}
+	// Tolerate plain selector maps (collector stores map[string]string as map[string]any).
+	if len(out) == 0 {
+		plain := stringMap(sel)
+		if len(plain) > 0 {
+			mlAny := map[string]any{}
+			for k, v := range plain {
+				mlAny[k] = v
+			}
+			out["matchLabels"] = mlAny
+		}
+	}
+	return out
+}
+
+func serviceTypeFromRaw(r manifest.Resource) string {
+	spec, _ := r.Raw["spec"].(map[string]any)
+	t := stringValue(spec["type"])
+	if t == "" {
+		return "ClusterIP"
+	}
+	return t
 }
 
 func formatSelectorSpec(sel map[string]any) string {
@@ -337,9 +504,10 @@ func endpointSlicesForService(svcName, ns string, slices []manifest.Resource) []
 	}
 	return out
 }
-func endpointSliceBackends(slices []manifest.Resource) (map[string]bool, bool) {
+func endpointSliceBackends(slices []manifest.Resource) (map[string]bool, bool, []string) {
 	out := map[string]bool{}
 	unresolved := false
+	unresolvedRefs := []string{}
 	for _, s := range slices {
 		eps, _ := s.Raw["endpoints"].([]any)
 		for _, e := range eps {
@@ -354,6 +522,7 @@ func endpointSliceBackends(slices []manifest.Resource) (map[string]bool, bool) {
 			tr, hasTR := em["targetRef"].(map[string]any)
 			if !hasTR {
 				unresolved = true
+				unresolvedRefs = append(unresolvedRefs, manifestRef(s)+"#missing-targetRef")
 				continue
 			}
 			kind := stringValue(tr["kind"])
@@ -362,23 +531,21 @@ func endpointSliceBackends(slices []manifest.Resource) (map[string]bool, bool) {
 			if ns == "" {
 				ns = s.Namespace
 			}
-			if kind == "" {
+			if kind == "" || name == "" {
 				unresolved = true
+				unresolvedRefs = append(unresolvedRefs, manifestRef(s)+"#incomplete-targetRef")
 				continue
 			}
 			if !strings.EqualFold(kind, "Pod") {
-				// Non-pod or unknown backend mapping cannot be reliably compared to pod label matches.
 				unresolved = true
-				continue
-			}
-			if name == "" {
-				unresolved = true
+				unresolvedRefs = append(unresolvedRefs, ns+"/"+kind+"/"+name)
 				continue
 			}
 			out[ns+"/"+name] = true
 		}
 	}
-	return out, unresolved
+	sort.Strings(unresolvedRefs)
+	return out, unresolved, unresolvedRefs
 }
 func setKeys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
