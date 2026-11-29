@@ -27,6 +27,9 @@ type RenderOptions struct {
 type RenderedFile struct {
 	TemplatePath string
 	Content      string
+	// Hook is true when the file was rendered from a Helm hook template. Hook
+	// resources are analyzed statically; they are never executed.
+	Hook bool
 }
 
 // RenderResult contains rendered chart output.
@@ -104,7 +107,12 @@ func (r *Renderer) Render(opts RenderOptions) (*RenderResult, error) {
 	client.Namespace = namespace
 	client.Replace = true
 	client.ClientOnly = true
-	client.IncludeCRDs = false
+	// Include CRDs from the chart and its subcharts' crds/ directories, matching
+	// `helm template --include-crds`. ClientOnly keeps this to rendering only:
+	// CRDs are never installed or applied.
+	client.IncludeCRDs = true
+	// Hooks are still rendered into the release's hook list by the Helm engine;
+	// disabling execution plus ClientOnly+DryRun guarantees they are never run.
 	client.DisableHooks = true
 	client.DisableOpenAPIValidation = true
 
@@ -117,9 +125,31 @@ func (r *Renderer) Render(opts RenderOptions) (*RenderResult, error) {
 	if strings.TrimSpace(rel.Manifest) != "" {
 		files = append(files, RenderedFile{TemplatePath: "manifest", Content: rel.Manifest})
 	}
-	// Hooks are disabled; no hook manifests included.
+	// Include rendered hook resources in the static inventory. Helm's engine
+	// separates hooks from the release manifest; this restores them with their
+	// template path so hook annotations and evidence are preserved.
+	for _, hook := range rel.Hooks {
+		if hook == nil || strings.TrimSpace(hook.Manifest) == "" {
+			continue
+		}
+		path := hook.Path
+		if strings.TrimSpace(path) == "" {
+			path = "hooks/" + strings.ToLower(hook.Kind) + "-" + hook.Name
+		}
+		content := hook.Manifest
+		if !strings.HasPrefix(strings.TrimSpace(content), "# Source:") {
+			content = "# Source: " + path + "\n" + content
+		}
+		files = append(files, RenderedFile{TemplatePath: path, Content: content, Hook: true})
+	}
 
-	sort.Slice(files, func(i, j int) bool { return files[i].TemplatePath < files[j].TemplatePath })
+	// Normal manifests sort first so duplicate-resource precedence is stable.
+	sort.SliceStable(files, func(i, j int) bool {
+		if files[i].Hook != files[j].Hook {
+			return !files[i].Hook
+		}
+		return files[i].TemplatePath < files[j].TemplatePath
+	})
 	return &RenderResult{
 		ChartPath:    chartPath,
 		ChartName:    chart.Metadata.Name,

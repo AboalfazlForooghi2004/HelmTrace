@@ -7,6 +7,9 @@ type SourceRef struct {
 	ChartPath     string `json:"chartPath,omitempty" yaml:"chartPath,omitempty"`
 	TemplatePath  string `json:"templatePath,omitempty" yaml:"templatePath,omitempty"`
 	DocumentIndex int    `json:"documentIndex" yaml:"documentIndex"`
+	// Hook marks resources rendered from Helm hook templates. Hook resources are
+	// analyzed statically only; HelmTrace never executes hooks.
+	Hook bool `json:"hook,omitempty" yaml:"hook,omitempty"`
 }
 
 // Resource is a normalized Kubernetes manifest resource for static analysis.

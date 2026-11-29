@@ -54,12 +54,12 @@ func TestExecuteScanValidChart(t *testing.T) {
 		}
 	}
 	errOutput := errBuf.String()
-	for _, want := range []string{
-		"warning: hooks are not rendered in local scan; hook resources are not analyzed",
-		"warning: CRDs are not included in local render; CRD resources may be unverified",
+	for _, unwanted := range []string{
+		"hooks are not rendered",
+		"CRDs are not included",
 	} {
-		if !strings.Contains(errOutput, want) {
-			t.Fatalf("expected stderr to contain %q, got %q", want, errOutput)
+		if strings.Contains(errOutput, unwanted) {
+			t.Fatalf("generic coverage warning %q should be removed, got %q", unwanted, errOutput)
 		}
 	}
 }

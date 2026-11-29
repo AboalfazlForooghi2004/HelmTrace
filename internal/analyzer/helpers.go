@@ -171,7 +171,14 @@ func evidenceSource(r manifest.Resource) findings.EvidenceSource {
 	if ref == "" {
 		ref = r.Source.ChartPath
 	}
-	return findings.EvidenceSource{Type: "manifest", Reference: ref, Detail: fmt.Sprintf("documentIndex=%d", r.Source.DocumentIndex)}
+	detail := fmt.Sprintf("documentIndex=%d", r.Source.DocumentIndex)
+	if r.Source.Hook {
+		detail += " hook=true"
+		if events := strings.TrimSpace(r.Annotations["helm.sh/hook"]); events != "" {
+			detail += " hookEvents=" + events
+		}
+	}
+	return findings.EvidenceSource{Type: "manifest", Reference: ref, Detail: detail}
 }
 
 func sortedKeys(m map[string]string) []string {

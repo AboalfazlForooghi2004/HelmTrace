@@ -80,11 +80,16 @@ func NewRootCommand(opts Options) *cobra.Command {
 	root.PersistentFlags().BoolVar(&compact, "compact", false, "Use compact output")
 	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "Show detailed per-check status")
 
+	// HelmTrace provides its own completion command, which includes automatic
+	// installation and a curated command order.
+	root.CompletionOptions.DisableDefaultCmd = true
+
 	root.AddCommand(newVersionCommand(opts.Version))
 	root.AddCommand(newScanCommand(opts))
 	root.AddCommand(newAnalyzeCommand(opts))
 	root.AddCommand(newDoctorCommand(opts.Version))
 	root.AddCommand(newCompareCommand(opts))
+	root.AddCommand(newCompletionCommand(root))
 
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		cmd.PrintErrln(err)

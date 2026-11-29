@@ -1,0 +1,19 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-post-install
+  annotations:
+    "helm.sh/hook": post-install
+    "helm.sh/hook-delete-policy": hook-succeeded
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        app: post-install
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: verify
+          image: busybox:1.36
+          command: ["sh", "-c", "echo post-install"]

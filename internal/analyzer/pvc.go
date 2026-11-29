@@ -106,7 +106,7 @@ func (a *PVCCoverageAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 		Description: "The rendered manifests for this chart define no PersistentVolumeClaim. " +
 			"This is an informational storage-coverage warning, not automatically a security vulnerability: " +
 			"many charts are stateless or use storage provisioned outside the chart. " +
-			"Helm hooks and CRDs are not rendered by local scan, so PVCs created only from those resources may not be visible.",
+			"Storage created by operators or resources outside this chart may not be visible in the rendered inventory.",
 		Evidence: evidence,
 		Recommendation: "Confirm whether the chart requires persistent storage. " +
 			"If it does, define a PVC template or a StatefulSet volumeClaimTemplate. " +

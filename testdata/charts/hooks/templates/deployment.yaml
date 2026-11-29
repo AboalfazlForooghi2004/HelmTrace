@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-app
+  labels:
+    app: hooks-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hooks-demo
+  template:
+    metadata:
+      labels:
+        app: hooks-demo
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.25
+          resources:
+            limits:
+              cpu: 100m
+              memory: 128Mi

@@ -20,9 +20,34 @@ helmtrace scan ./my-chart -n production --image-scan
 Local-mode guarantees:
 - No Kubernetes connection or kubeconfig required.
 - No cluster access attempted unless live flags are explicitly provided.
+- Helm hooks and CRDs are rendered locally and analyzed like any other manifest, but hooks are never executed and CRDs are never installed or applied.
 - Live/runtime checks are reported as skipped/not verified, never claimed as verified.
 - Native Kubernetes security controls always run against rendered manifests.
 - Trivy is never invoked and nothing is installed or downloaded unless `--image-scan` is passed.
+
+### Local Helm Rendering
+
+HelmTrace renders charts in-process with the Helm Go SDK using `ClientOnly` and `DryRun` (the same no-cluster path as `helm template`), including local dependencies under `charts/`.
+
+What is included in static analysis:
+- **Normal templates**: all rendered manifests, as before.
+- **Helm hooks**: hook templates are rendered by Helm even though they are excluded from the release manifest. HelmTrace adds each rendered hook resource (pre-install, post-install, pre-upgrade, test, and so on) to the same inventory used by every static analyzer. Helm hook annotations such as `helm.sh/hook`, `helm.sh/hook-weight`, and `helm.sh/hook-delete-policy` are preserved on the resource, and findings for hook resources include `hook=true` plus `hookEvents=<events>` in the evidence-source detail.
+- **CRDs**: resources stored in the root chart's and subcharts' `crds/` directories are included, equivalent to `helm template --include-crds`. They are parsed and analyzed like any other manifest (for example, cluster-scoped namespace handling and RBAC/image/DNS-free static checks) without a cluster connection.
+- **Subcharts**: hooks and CRDs from bundled dependencies under `charts/` are included with their source paths preserved.
+
+Rendering guarantees:
+- Hooks are **never executed**. The renderer uses `ClientOnly`, `DryRun`, and `DisableHooks`, and Helm returns rendered hook objects without running them.
+- CRDs are **never installed or applied**. `ClientOnly` skips Helm's CRD installation path; CRDs are only rendered into the inventory.
+- No Kubernetes client, kubeconfig, or API server is used for a local render.
+- No external `helm` binary is required.
+
+Deduplication:
+- Combining normal manifests, hooks, and CRDs de-duplicates resources by `apiVersion/kind/namespace/name`. Normal manifests take precedence, then hooks, then CRDs. Each skipped duplicate produces an explicit warning instead of a second copy of the resource or duplicate findings.
+
+Warnings:
+- The previous generic warnings claiming hooks are not rendered and CRDs are not included have been removed.
+- Warnings are still emitted when rendering genuinely fails, when a rendered document is malformed or skipped (for example a missing `metadata.name`), or when a duplicate resource is skipped.
+- `hooks-coverage` and `crds-coverage` checks report how many hook and CRD resources were included, and state the never-executed and never-installed guarantees.
 
 ### Kubernetes Mode (existing kubeconfig/context)
 
@@ -111,7 +136,7 @@ Finding categories are separate from severity and are shared by native analyzers
 
 ## Current Capabilities
 
-- Local Helm render via Helm Go SDK (`ClientOnly`, `DryRun`, hooks/CRDs not rendered; warnings/checks emitted).
+- Local Helm render via Helm Go SDK (`ClientOnly`, `DryRun`; Helm hooks rendered and statically analyzed but never executed, CRDs from `crds/` included like `helm template --include-crds` but never installed).
 - Static analyzers:
   - Security: HT-SEC-001..012 (privileged, root, escalation, host namespaces, hostPath, dangerous capabilities, embedded credentials, missing limits, missing `runAsNonRoot`).
   - Service exposure: HT-SVC-001..006 (empty selector, no match, multi-workload, overlap, NodePort, LoadBalancer/externalIPs).
@@ -143,7 +168,8 @@ Integration tests use local fixture charts under `testdata/charts`; they do not 
 - **Trivy**: image scanning requires `--image-scan` and a usable Trivy installation. Direct Trivy Go library integration is not implemented: Trivy exposes a large, fast-moving engine API with its own DB/image/cache lifecycle, and embedding it was not adopted without a verified dependency and compatibility plan. Rendered-manifest config scanning is covered by HelmTrace's native analyzers. HelmTrace can install Trivy only interactively, into a user-local cache directory; it never uses sudo, system packages, or silent downloads. A cached outdated database can still be used after the user declines an update when Trivy accepts it, but the report warns and includes its last-updated timestamp. If Trivy rejects the cached database (for example due to schema incompatibility), the per-image scans fail and the result is incomplete.
 - **Native Kubernetes controls**: the integration is a native, curated implementation of six Kubescape control semantics, not the full Kubescape engine or framework library. It does not execute the Kubescape binary or import Kubescape packages, and it does not download frameworks. Live API coverage is limited to `analyze` without a chart/release manifest (to avoid duplicate findings); `scan --live` and manifest-based flows use rendered/release manifests.
 - **Images**: reference/tag analysis and optional Trivy scanning only. Images are never pulled by HelmTrace itself, and image signatures are not verified.
-- **PVC warning**: HT-PVC-001 only considers rendered manifests. A chart may create storage through Helm hooks, CRDs/operators, or resources not rendered locally, so absence from the inventory is reported as inferred/informational, not as a vulnerability.
+- **PVC warning**: HT-PVC-001 considers all rendered manifests, including Helm hooks and CRDs. Storage provisioned by operators, admission controllers, or resources outside the chart may still not be visible, so absence from the inventory is reported as inferred/informational, not as a vulnerability.
+- **Hooks and CRDs**: hook resources are statically analyzed but their lifecycle is not simulated: HelmTrace does not execute hooks or model resources they create at runtime (for example, a pre-install Job that generates a ConfigMap). CRDs in `crds/` are not templated by Helm, so chart values cannot affect their content; CRDs defined in templates instead are rendered normally and also analyzed. Helm's local `lookup` function returns empty and default capabilities are used, so templates that depend on live cluster state may render differently than during an install.
 - **Runtime collectors/eBPF**: not integrated. Runtime checks are reported as skipped/not verified.
 - **NetworkPolicy**: static manifest analysis only. Does not prove CNI enforcement, actual traffic reachability, or runtime allow/deny behavior.
 - **RBAC**: static manifest analysis only. Does not evaluate live authorization decisions or effective permissions after aggregation; ClusterRoles/ClusterRoleBindings are analyzed only when present in rendered/release manifests, and live collection is namespace-scoped.

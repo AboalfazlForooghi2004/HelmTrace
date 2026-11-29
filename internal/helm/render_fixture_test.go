@@ -19,8 +19,8 @@ func TestRenderAndInventoryFixtureValidChart(t *testing.T) {
 	if len(inv.Resources) != 2 {
 		t.Fatalf("expected 2 resources, got %d", len(inv.Resources))
 	}
-	if !hasWarning(warnings, "hooks are not rendered") || !hasWarning(warnings, "CRDs are not included") {
-		t.Fatalf("expected hooks/crds coverage warnings, got: %v", warnings)
+	if hasWarning(warnings, "hooks are not rendered") || hasWarning(warnings, "CRDs are not included") {
+		t.Fatalf("generic hooks/CRDs warnings should be removed, got: %v", warnings)
 	}
 	for _, resource := range inv.Resources {
 		if resource.Namespace != "fixture-ns" {

@@ -14,6 +14,8 @@ type ParseOptions struct {
 	ChartPath        string
 	DefaultNamespace string
 	TemplatePath     string
+	// Hook records whether the document came from a Helm hook template.
+	Hook bool
 }
 
 // ParseYAMLDocuments parses multi-document YAML into normalized resources.
@@ -113,6 +115,7 @@ func parseDocument(content string, opts ParseOptions, index int) (*Resource, str
 			ChartPath:     opts.ChartPath,
 			TemplatePath:  templatePath,
 			DocumentIndex: index,
+			Hook:          opts.Hook,
 		},
 		Raw: obj,
 	}, "", nil

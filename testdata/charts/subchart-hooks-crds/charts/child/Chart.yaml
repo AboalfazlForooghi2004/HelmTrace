@@ -1,0 +1,5 @@
+apiVersion: v2
+name: child
+version: 0.1.0
+type: application
+description: Subchart fixture with a hook and a CRD.

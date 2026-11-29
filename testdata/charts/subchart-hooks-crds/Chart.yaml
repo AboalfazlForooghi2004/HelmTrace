@@ -1,0 +1,5 @@
+apiVersion: v2
+name: subchart-hooks-crds
+version: 0.1.0
+type: application
+description: Fixture chart with subchart hooks and CRDs plus a parent resource.

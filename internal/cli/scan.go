@@ -52,8 +52,7 @@ func newScanCommand(opts Options) *cobra.Command {
 			result.Target.SetOverrides = len(setValues)
 
 			result.Checks = append(result.Checks, findings.CheckResult{Name: "helm-render", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Required: true, Reason: fmt.Sprintf("rendered chart %s (%s) with %d resources", renderRes.ChartName, renderRes.ChartVersion, len(inv.Resources))})
-			result.Checks = append(result.Checks, findings.CheckResult{Name: "hooks-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "hooks are not rendered in local scan; hook resources are not analyzed"})
-			result.Checks = append(result.Checks, findings.CheckResult{Name: "crds-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "CRDs are not included in local render; CRD resources may be unverified"})
+			result.Checks = append(result.Checks, renderCoverageChecks(inv)...)
 			for _, w := range warnings {
 				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
 			}
