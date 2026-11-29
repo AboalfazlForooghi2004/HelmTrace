@@ -230,7 +230,7 @@ func analyzeKubescapeInventory(checkName string, inv *manifest.Inventory, defaul
 
 	return out, []findings.CheckResult{{
 		Name: checkName, Status: findings.CheckCompleted, VerificationMethod: method,
-		Reason: fmt.Sprintf("evaluated %d %s workloads against %d Kubescape-compatible controls using a native engine (Kubescape binary/library not executed; no framework download)", checked, sourceLabel, len(kubescapeControls)),
+		Reason: fmt.Sprintf("evaluated %d %s workloads against %d native Kubernetes security controls (Kubescape-compatible subset; Kubescape binary/library not executed, no framework download)", checked, sourceLabel, len(kubescapeControls)),
 	}}, nil
 }
 

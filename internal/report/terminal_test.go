@@ -22,10 +22,116 @@ func TestRenderFullNoFindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	for _, want := range []string{"HelmTrace Scan Report", "Result: COMPLETED - no findings in completed checks", "helm-render: completed [static]"} {
+	for _, want := range []string{"HelmTrace Scan Report", "Result: COMPLETED - no findings in completed checks", "Checks: 1 completed · 0 skipped · 0 failed"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in %q", want, out)
 		}
+	}
+	if strings.Contains(out, "helm-render: completed [static]") {
+		t.Fatalf("default output should not print detailed check status: %q", out)
+	}
+}
+
+func TestRenderDefaultCheckSummaryShowsImportantSkips(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{ChartPath: "./chart", Namespace: "default", Mode: "scan"},
+		GeneratedAt: time.Now(),
+		Checks: []findings.CheckResult{
+			{Name: "helm-render", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic},
+			{Name: "hooks-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "hooks are not rendered"},
+			{Name: "crds-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "CRDs are not included"},
+			{Name: "kubescape-controls", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: "evaluated workloads against native Kubernetes security controls"},
+			{Name: "trivy", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "image scan not requested; use --image-scan"},
+			{Name: "kubernetes-api-live-state", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "requires a live cluster"},
+			{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Reason: "no runtime evidence available"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Checks: 2 completed · 5 skipped · 0 failed",
+		"Skipped:",
+		"Trivy — image scan not requested; use --image-scan",
+		"Live Kubernetes checks — requires a live cluster",
+		"Runtime checks — no runtime evidence available",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %q", want, out)
+		}
+	}
+	if strings.Contains(out, "Native Kubernetes Security Controls") {
+		t.Fatalf("completed native controls must not be listed as skipped: %q", out)
+	}
+	for _, forbidden := range []string{"disabled", "--enable-kubescape", "--enable-trivy"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("native controls and image scanning must not be reported as disabled: %q", out)
+		}
+	}
+	for _, hidden := range []string{"hooks-coverage", "crds-coverage"} {
+		if strings.Contains(out, hidden) {
+			t.Fatalf("low-value coverage check %q should be hidden by default: %q", hidden, out)
+		}
+	}
+}
+
+func TestRenderVerboseShowsDetailedCheckStatus(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{Verbose: true})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{ChartPath: "./chart", Mode: "scan"},
+		GeneratedAt: time.Now(),
+		Checks: []findings.CheckResult{
+			{Name: "helm-render", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic},
+			{Name: "hooks-coverage", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Reason: "hooks are not rendered"},
+			{Name: "kubescape-controls", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: "native Kubernetes security controls completed"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Checks: 2 completed · 1 skipped · 0 failed",
+		"Check Status",
+		"helm-render: completed [static]",
+		"hooks-coverage: skipped [static]",
+		"kubescape-controls: completed [static]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in verbose output %q", want, out)
+		}
+	}
+	if strings.Contains(out, "disabled") {
+		t.Fatalf("native controls must never be reported as disabled: %q", out)
+	}
+}
+
+func TestRenderCompactResourceOmitsNamespace(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{Compact: true})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target: findings.AnalysisTarget{ChartPath: "./chart", Mode: "scan"},
+		Findings: []findings.Finding{{
+			RuleID: "HT-SEC-001", Severity: findings.SeverityHigh, Title: "Privileged",
+			Resource: findings.ResourceRef{Kind: "Deployment", Namespace: "default", Name: "override-app"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "resource=Deployment/override-app") {
+		t.Fatalf("expected compact resource, got %q", out)
+	}
+	if !strings.Contains(out, "namespace=default") {
+		t.Fatalf("expected namespace to be reported separately, got %q", out)
+	}
+	if strings.Contains(out, "resource=Deployment/default/override-app") {
+		t.Fatalf("resource should not embed the namespace: %q", out)
 	}
 }
 

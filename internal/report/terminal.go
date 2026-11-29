@@ -14,6 +14,7 @@ import (
 type TerminalOptions struct {
 	NoColor bool
 	Compact bool
+	Verbose bool
 }
 
 type TerminalReporter struct {
@@ -69,7 +70,7 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 		writeFindingDetails(w, sorted, width, color)
 	}
 
-	writeCheckStatus(w, result)
+	writeCheckStatus(w, result, r.opts.Verbose)
 	writeResult(w, result)
 	return nil
 }
@@ -199,12 +200,41 @@ func writeFindingDetails(w io.Writer, sorted []findings.Finding, width int, colo
 	}
 }
 
-func writeCheckStatus(w io.Writer, result findings.AnalysisResult) {
-	fmt.Fprintln(w, "\nCheck Status")
+type checkSummaryItem struct {
+	label  string
+	reason string
+}
+
+// writeCheckStatus renders a compact check summary by default and the full
+// per-check detail when verbose output is requested.
+func writeCheckStatus(w io.Writer, result findings.AnalysisResult, verbose bool) {
+	completed, skipped, failed := result.CheckCounts()
+	fmt.Fprintf(w, "\nChecks: %d completed · %d skipped · %d failed\n", completed, skipped, failed)
+	if verbose {
+		writeCheckStatusDetails(w, result)
+		return
+	}
+	if items := summarizeChecks(result.Checks, findings.CheckSkipped); len(items) > 0 {
+		fmt.Fprintln(w, "\nSkipped:")
+		for _, item := range items {
+			fmt.Fprintf(w, "  • %s — %s\n", item.label, item.reason)
+		}
+	}
+	if items := summarizeChecks(result.Checks, findings.CheckFailed); len(items) > 0 {
+		fmt.Fprintln(w, "\nFailed:")
+		for _, item := range items {
+			fmt.Fprintf(w, "  • %s — %s\n", item.label, item.reason)
+		}
+	}
+}
+
+func writeCheckStatusDetails(w io.Writer, result findings.AnalysisResult) {
 	if len(result.Checks) == 0 {
+		fmt.Fprintln(w, "\nCheck Status")
 		fmt.Fprintln(w, "- none")
 		return
 	}
+	fmt.Fprintln(w, "\nCheck Status")
 	for _, c := range sortChecks(result.Checks) {
 		line := fmt.Sprintf("- %s: %s", c.Name, c.Status)
 		if c.VerificationMethod != "" {
@@ -218,6 +248,91 @@ func writeCheckStatus(w io.Writer, result findings.AnalysisResult) {
 		}
 		fmt.Fprintln(w, line)
 	}
+}
+
+// summarizeChecks groups checks with the same user-facing label so the default
+// report stays short even when many low-level checks share one prerequisite.
+func summarizeChecks(checks []findings.CheckResult, status findings.CheckStatus) []checkSummaryItem {
+	var out []checkSummaryItem
+	seen := map[string]bool{}
+	for _, c := range sortChecks(checks) {
+		if c.Status != status {
+			continue
+		}
+		if status == findings.CheckSkipped && !isImportantSkippedCheck(c) {
+			continue
+		}
+		label := checkSummaryLabel(c)
+		if seen[label] {
+			continue
+		}
+		seen[label] = true
+		reason := sanitize(c.Reason)
+		if reason == "" {
+			reason = string(status)
+		}
+		if status == findings.CheckFailed && c.Error != "" {
+			reason += " (" + sanitize(c.Error) + ")"
+		}
+		out = append(out, checkSummaryItem{label: label, reason: reason})
+	}
+	return out
+}
+
+// isImportantSkippedCheck hides low-level coverage limitations from the default
+// summary. Required skips and optional integrations/live/runtime prerequisites
+// remain visible because they affect how the result should be interpreted.
+func isImportantSkippedCheck(c findings.CheckResult) bool {
+	if c.Required {
+		return true
+	}
+	switch c.Name {
+	case "hooks-coverage", "crds-coverage", "selector-live-backends", "port-runtime-listening", "helm-render":
+		return false
+	}
+	if c.Name == "drift-analysis" || strings.HasPrefix(c.Name, "drift-kind-") || strings.HasPrefix(c.Name, "chart-release-drift") {
+		return false
+	}
+	return true
+}
+
+func checkSummaryLabel(c findings.CheckResult) string {
+	name := c.Name
+	switch {
+	case name == "kubescape-controls" || strings.HasPrefix(name, "kubescape-controls-"):
+		return "Native Kubernetes Security Controls"
+	case name == "trivy" || name == "trivy-install" || name == "trivy-database" || strings.HasPrefix(name, "trivy:") || strings.HasPrefix(name, "trivy-image:"):
+		return "Trivy"
+	case name == "drift-analysis" || strings.HasPrefix(name, "drift-kind-"):
+		return "Drift analysis"
+	case strings.HasPrefix(name, "chart-release-"):
+		return "Chart vs release"
+	case name == "helm-release":
+		return "Helm release"
+	case name == "release-manifest":
+		return "Release manifest"
+	case c.VerificationMethod == findings.VerificationRuntime || name == "runtime-observation" || strings.Contains(name, "runtime"):
+		return "Runtime checks"
+	case c.VerificationMethod == findings.VerificationKubernetesAPI || strings.HasPrefix(name, "kubernetes-") || strings.HasPrefix(name, "live-") || strings.HasPrefix(name, "release-live-"):
+		return "Live Kubernetes checks"
+	default:
+		return humanizeCheckName(name)
+	}
+}
+
+func humanizeCheckName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "check"
+	}
+	words := strings.Split(name, "-")
+	for i, word := range words {
+		if word == "" {
+			continue
+		}
+		words[i] = strings.ToUpper(word[:1]) + word[1:]
+	}
+	return strings.Join(words, " ")
 }
 
 func writeResult(w io.Writer, result findings.AnalysisResult) {
@@ -401,8 +516,8 @@ func (r *TerminalReporter) renderCompact(w io.Writer, result findings.AnalysisRe
 	fmt.Fprintf(w, "target=%s chart_version=%q values_files=%d set_overrides=%d findings=%d critical=%d high=%d medium=%d low=%d info=%d checks=%d completed=%d skipped=%d failed=%d not_applicable=%d\n",
 		targetString(result.Target), sanitize(result.Target.ChartVersion), len(result.Target.ValuesFiles), result.Target.SetOverrides, len(result.Findings), s.Critical, s.High, s.Medium, s.Low, s.Info, len(result.Checks), completed, skipped, failed, notApplicable)
 	for _, f := range sortFindings(result.Findings) {
-		fmt.Fprintf(w, "finding severity=%s rule=%s category=%s resource=%s verification=%s/%s title=%q\n",
-			f.Severity, f.RuleID, f.Category.Label(), tableResource(f.Resource), f.VerificationMethod, f.VerificationStatus, sanitize(f.Title))
+		fmt.Fprintf(w, "finding severity=%s rule=%s category=%s resource=%s namespace=%s verification=%s/%s title=%q\n",
+			f.Severity, f.RuleID, f.Category.Label(), tableResource(f.Resource), valueOrDefault(f.Resource.Namespace, "_cluster"), f.VerificationMethod, f.VerificationStatus, sanitize(f.Title))
 	}
 	for _, c := range sortChecks(result.Checks) {
 		fmt.Fprintf(w, "check name=%s status=%s verification=%s reason=%q\n", c.Name, c.Status, c.VerificationMethod, sanitize(c.Reason))
@@ -477,13 +592,12 @@ func targetString(t findings.AnalysisTarget) string {
 }
 
 // tableResource is the compact resource identifier used in the findings table.
-// The full APIVersion/kind/namespace/name (and container) remain available in
-// the details section.
+// The namespace is reported separately (Finding Details and compact output) so
+// long namespace names do not force the resource column to wrap.
 func tableResource(r findings.ResourceRef) string {
 	kind := valueOrDefault(r.Kind, "Unknown")
-	ns := valueOrDefault(r.Namespace, "_cluster")
 	name := valueOrDefault(r.Name, "<unnamed>")
-	return kind + "/" + ns + "/" + name
+	return kind + "/" + name
 }
 
 func formatResource(r findings.ResourceRef) string {

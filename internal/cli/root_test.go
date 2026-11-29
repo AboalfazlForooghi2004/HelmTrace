@@ -35,18 +35,19 @@ func TestExecuteDoctor(t *testing.T) {
 func TestExecuteScanValidChart(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	code := Execute([]string{"scan", "../../testdata/charts/valid", "-n", "test-ns"}, &out, &errBuf)
-	if code != ExitSuccess {
-		t.Fatalf("expected exit %d, got %d stdout=%s stderr=%s", ExitSuccess, code, out.String(), errBuf.String())
+	if code != ExitSuccess && code != ExitFindings {
+		t.Fatalf("expected exit %d or %d, got %d stdout=%s stderr=%s", ExitSuccess, ExitFindings, code, out.String(), errBuf.String())
 	}
 	output := out.String()
 	for _, want := range []string{
 		"HelmTrace Scan Report",
 		"Target: ../../testdata/charts/valid (ns=test-ns)",
 		"Mode: scan",
-		"Result: COMPLETED",
-		"kubernetes-api-live-state: skipped [kubernetes-api]",
-		"runtime-observation: skipped [runtime]",
-		"trivy: skipped [static]",
+		"Result: COMPLETED WITH FINDINGS",
+		"KS-C-0034",
+		"Live Kubernetes checks — ",
+		"Runtime checks — ",
+		"Trivy — image scan not requested; use --image-scan",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("expected output to contain %q, got %q", want, output)

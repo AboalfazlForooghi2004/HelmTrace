@@ -15,8 +15,7 @@ import (
 
 func newScanCommand(opts Options) *cobra.Command {
 	var namespace string
-	var enableTrivy bool
-	var enableKubescape bool
+	var imageScan bool
 	var trivyBinary string
 	var kubeContext string
 	var kubeconfig string
@@ -29,6 +28,7 @@ func newScanCommand(opts Options) *cobra.Command {
 			setValues, _ := cmd.Flags().GetStringArray("set")
 			noColor, _ := cmd.Flags().GetBool("no-color")
 			compact, _ := cmd.Flags().GetBool("compact")
+			verbose, _ := cmd.Flags().GetBool("verbose")
 			failOn, _ := cmd.Flags().GetString("fail-on")
 			threshold, perr := ParseFailOn(failOn)
 			if perr != nil {
@@ -59,26 +59,43 @@ func newScanCommand(opts Options) *cobra.Command {
 			}
 
 			aInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: inv, RenderedInventory: inv}
-			fs, cs := runStaticAnalyzers(cmd.Context(), aInput, enableKubescape)
+			fs, cs := runStaticAnalyzers(cmd.Context(), aInput)
 			result.Findings = append(result.Findings, fs...)
 			result.Checks = append(result.Checks, cs...)
 
-			// Optional Trivy image scanning. Never silently downloads DB.
-			if enableTrivy {
-				adapter := trivy.NewAdapter(trivyBinary)
+			// Trivy image scanning is requested explicitly with --image-scan.
+			// Without it, Trivy is never invoked and nothing is installed or
+			// downloaded. Images are discovered before any install/DB preflight so
+			// a chart with no images is reported not_applicable without side effects.
+			if imageScan {
 				images := analyzer.CollectImages(inv)
 				if len(images) == 0 {
-					result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckNotApplicable, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "no container images found for scanning"})
+					result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckNotApplicable, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "no container images found in rendered manifests; image scan not applicable"})
 				} else {
-					for _, img := range images {
-						fs, check := adapter.ScanImage(cmd.Context(), img)
-						check.Required = true // user enabled this integration
-						result.Checks = append(result.Checks, check)
-						result.Findings = append(result.Findings, fs...)
+					mgr := trivy.NewManager()
+					mgr.Binary = trivyBinary
+					mgr.Interactive = trivy.IsInteractive(cmd.InOrStdin())
+					mgr.Prompter = trivy.NewTerminalPrompter(cmd.InOrStdin(), cmd.ErrOrStderr())
+					prep, perr := mgr.Prepare(cmd.Context())
+					result.Checks = append(result.Checks, prep.Checks...)
+					for _, w := range prep.Warnings {
+						fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
+					}
+					if perr != nil {
+						result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic, Required: true, Reason: perr.Error()})
+					} else {
+						adapter := trivy.NewAdapter(prep.BinaryPath)
+						adapter.CacheDir = prep.CacheDir
+						for _, img := range images {
+							fs, check := adapter.ScanImage(cmd.Context(), img)
+							check.Required = true // the user explicitly requested image scanning
+							result.Checks = append(result.Checks, check)
+							result.Findings = append(result.Findings, fs...)
+						}
 					}
 				}
 			} else {
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "trivy scanning disabled; enable with --enable-trivy"})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "trivy", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationStatic, Required: false, Reason: "image scan not requested; use --image-scan to scan container images with Trivy"})
 			}
 
 			// Optional live K8s checks in scan mode: if kube context/config provided, attempt read-only live checks.
@@ -87,7 +104,7 @@ func newScanCommand(opts Options) *cobra.Command {
 			if liveAttempted || live {
 				client, _, kerr := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
 				if kerr != nil {
-					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified", Error: kerr.Error()})
+					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified (provide a valid --kubeconfig or --context)", Error: kerr.Error()})
 				} else {
 					col := kubernetes.NewCollector(client)
 					liveRes, cerr := col.Collect(cmd.Context(), kubernetes.Options{Namespace: renderRes.Namespace})
@@ -123,8 +140,8 @@ func newScanCommand(opts Options) *cobra.Command {
 				}
 			} else {
 				result.Checks = append(result.Checks,
-					findings.CheckResult{Name: "kubernetes-api-live-state", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "live Kubernetes API verification not performed in static scan"},
-					findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected in static scan"},
+					findings.CheckResult{Name: "kubernetes-api-live-state", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "live Kubernetes API verification not performed in static scan; requires a live cluster (use --live, --context, or --kubeconfig)"},
+					findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected in static scan; no runtime evidence available"},
 				)
 			}
 			if liveAttempted || live {
@@ -132,7 +149,7 @@ func newScanCommand(opts Options) *cobra.Command {
 			}
 
 			result.Findings = normalizeFindings(result.Findings)
-			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact})
+			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
 				return &exitError{code: ExitOperational, err: fmt.Errorf("render report: %w", err)}
 			}
@@ -147,9 +164,8 @@ func newScanCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringArray("set", nil, "Set values on the command line")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Namespace for rendering")
 	cmd.Flags().String("fail-on", "medium", "Minimum severity that causes exit code 1 (critical, high, medium, low, info, none)")
-	cmd.Flags().BoolVar(&enableTrivy, "enable-trivy", false, "Enable optional Trivy image scanning (requires an existing trivy binary; no install or DB download)")
-	cmd.Flags().BoolVar(&enableKubescape, "enable-kubescape", false, "Enable native Kubescape-compatible control checks (no Kubescape binary, library, or framework download)")
-	cmd.Flags().StringVar(&trivyBinary, "trivy-binary", "trivy", "Path to trivy binary")
+	cmd.Flags().BoolVar(&imageScan, "image-scan", false, "Discover container images in rendered manifests and scan them with Trivy")
+	cmd.Flags().StringVar(&trivyBinary, "trivy-binary", "", "Optional path to an existing Trivy binary (defaults to PATH or a HelmTrace-managed install)")
 	cmd.Flags().Bool("live", false, "Attempt read-only live Kubernetes checks using kubeconfig")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context for live checks")
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig for live checks")

@@ -16,7 +16,6 @@ import (
 func newAnalyzeCommand(opts Options) *cobra.Command {
 	var namespace string
 	var release string
-	var enableKubescape bool
 	var kubeContext string
 	var kubeconfig string
 	cmd := &cobra.Command{
@@ -26,6 +25,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			noColor, _ := cmd.Flags().GetBool("no-color")
 			compact, _ := cmd.Flags().GetBool("compact")
+			verbose, _ := cmd.Flags().GetBool("verbose")
 			valuesFiles, _ := cmd.Flags().GetStringArray("values")
 			setValues, _ := cmd.Flags().GetStringArray("set")
 			failOn, _ := cmd.Flags().GetString("fail-on")
@@ -60,7 +60,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 				}
 				// Run static analyzers on rendered inventory
 				aInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: inv, RenderedInventory: inv}
-				fs, cs := runStaticAnalyzers(cmd.Context(), aInput, enableKubescape)
+				fs, cs := runStaticAnalyzers(cmd.Context(), aInput)
 				result.Findings = append(result.Findings, fs...)
 				result.Checks = append(result.Checks, cs...)
 			} else {
@@ -99,7 +99,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 			// port, NetworkPolicy, RBAC, and image checks entirely.
 			if !chartProvided && renderedInv != nil {
 				aInput := analyzer.Input{Namespace: result.Target.Namespace, ReleaseName: release, Inventory: renderedInv, RenderedInventory: renderedInv}
-				fs, cs := runStaticAnalyzers(cmd.Context(), aInput, enableKubescape)
+				fs, cs := runStaticAnalyzers(cmd.Context(), aInput)
 				result.Findings = append(result.Findings, fs...)
 				result.Checks = append(result.Checks, cs...)
 			}
@@ -107,7 +107,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 			// Live K8s collection is required for analyze mode.
 			client, _, err := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
 			if err != nil {
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified", Error: err.Error()})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified (provide a valid --kubeconfig or --context)", Error: err.Error()})
 			} else {
 				col := kubernetes.NewCollector(client)
 				allLive, colErr := col.CollectAll(cmd.Context(), namespace)
@@ -126,10 +126,10 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 					liveInv := &manifest.Inventory{Namespace: namespace, Resources: liveResources}
 					aInput := analyzer.Input{Namespace: namespace, ReleaseName: release, Inventory: renderedInv, RenderedInventory: renderedInv, LiveInventory: liveInv, LiveAllResources: allLive.AllResources, LiveChecks: allLive.Checks}
 					liveAnalyzers := []analyzer.Analyzer{analyzer.NewLiveSelectorAnalyzer()}
-					// Run live Kubescape-compatible controls only when no rendered or
-					// release-manifest inventory exists, avoiding duplicate findings under
-					// different verification methods for the same resources.
-					if enableKubescape && renderedInv == nil {
+					// Native Kubernetes security controls always run. Use the live form
+					// only when no rendered or release-manifest inventory exists, so the
+					// same resources are not reported under two verification methods.
+					if renderedInv == nil {
 						liveAnalyzers = append(liveAnalyzers, analyzer.NewKubescapeLiveAnalyzer())
 					}
 					if release != "" {
@@ -156,7 +156,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 
 			result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected; runtime collector not integrated"})
 			result.Findings = normalizeFindings(result.Findings)
-			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact})
+			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
 				return &exitError{code: ExitOperational, err: fmt.Errorf("render report: %w", err)}
 			}
@@ -169,7 +169,6 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 	}
 	cmd.Flags().String("fail-on", "medium", "Minimum severity that causes exit code 1 (critical, high, medium, low, info, none)")
 	cmd.Flags().StringVar(&release, "release", "", "Installed Helm release name")
-	cmd.Flags().BoolVar(&enableKubescape, "enable-kubescape", false, "Enable native Kubescape-compatible control checks (no Kubescape binary, library, or framework download)")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Kubernetes namespace")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context")
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")

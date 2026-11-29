@@ -17,7 +17,6 @@ import (
 func newCompareCommand(opts Options) *cobra.Command {
 	var namespace string
 	var release string
-	var enableKubescape bool
 	var kubeContext string
 	var kubeconfig string
 	cmd := &cobra.Command{
@@ -30,6 +29,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 			}
 			noColor, _ := cmd.Flags().GetBool("no-color")
 			compact, _ := cmd.Flags().GetBool("compact")
+			verbose, _ := cmd.Flags().GetBool("verbose")
 			valuesFiles, _ := cmd.Flags().GetStringArray("values")
 			setValues, _ := cmd.Flags().GetStringArray("set")
 			failOn, _ := cmd.Flags().GetString("fail-on")
@@ -64,7 +64,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 
 			// Static analyzers on rendered chart
 			staticInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: renderedInv, RenderedInventory: renderedInv}
-			fs, cs := runStaticAnalyzers(cmd.Context(), staticInput, enableKubescape)
+			fs, cs := runStaticAnalyzers(cmd.Context(), staticInput)
 			result.Findings = append(result.Findings, fs...)
 			result.Checks = append(result.Checks, cs...)
 
@@ -115,7 +115,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 			// Live cluster comparison against rendered chart/release intent
 			client, _, kerr := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
 			if kerr != nil {
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified", Error: kerr.Error()})
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified (provide a valid --kubeconfig or --context)", Error: kerr.Error()})
 			} else {
 				col := kubernetes.NewCollector(client)
 				allLive, cerr := col.CollectAll(cmd.Context(), result.Target.Namespace)
@@ -153,7 +153,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 
 			result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected; runtime collector not integrated"})
 			result.Findings = normalizeFindings(result.Findings)
-			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact})
+			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
 				return &exitError{code: ExitOperational, err: fmt.Errorf("render report: %w", err)}
 			}
@@ -166,7 +166,6 @@ func newCompareCommand(opts Options) *cobra.Command {
 	}
 	cmd.Flags().String("fail-on", "medium", "Minimum severity that causes exit code 1 (critical, high, medium, low, info, none)")
 	cmd.Flags().StringVar(&release, "release", "", "Installed Helm release name (required)")
-	cmd.Flags().BoolVar(&enableKubescape, "enable-kubescape", false, "Enable native Kubescape-compatible control checks (no Kubescape binary, library, or framework download)")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Kubernetes namespace")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context")
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")

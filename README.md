@@ -2,7 +2,7 @@
 
 HelmTrace is a Kubernetes assurance CLI that analyzes Helm charts, installed releases, and live cluster state for security, configuration, and runtime exposure issues.
 
-> **Status:** Active implementation on `feature/gate-2-helm-renderer`. Local static scan, read-only Kubernetes analyze/compare, optional Trivy image scanning, opt-in native Kubescape-compatible controls, RBAC/image/exposure/PVC-coverage rules, conservative finding correlation, and terminal reporting are implemented. Runtime collectors and JSON/SARIF export are not implemented.
+> **Status:** Active implementation on `feature/gate-2-helm-renderer`. Local static scan, read-only Kubernetes analyze/compare, explicitly requested Trivy image scanning with guided installation and database preflight, always-on native Kubernetes security controls (a curated Kubescape-compatible subset), RBAC/image/exposure/PVC-coverage rules, conservative finding correlation, and terminal reporting are implemented. Runtime collectors and JSON/SARIF export are not implemented.
 
 ## Operating Modes
 
@@ -14,14 +14,15 @@ Local mode renders a local Helm chart and runs static analyzers only. It does no
 helmtrace scan ./my-chart
 helmtrace scan ./my-chart -f values-prod.yaml
 helmtrace scan ./my-chart -f values.yaml -f values-prod.yaml --set replicaCount=3
-helmtrace scan ./my-chart -n production --enable-trivy
-helmtrace scan ./my-chart --enable-kubescape
+helmtrace scan ./my-chart -n production --image-scan
 ```
 
 Local-mode guarantees:
 - No Kubernetes connection or kubeconfig required.
 - No cluster access attempted unless live flags are explicitly provided.
 - Live/runtime checks are reported as skipped/not verified, never claimed as verified.
+- Native Kubernetes security controls always run against rendered manifests.
+- Trivy is never invoked and nothing is installed or downloaded unless `--image-scan` is passed.
 
 ### Kubernetes Mode (existing kubeconfig/context)
 
@@ -44,19 +45,48 @@ Kubernetes-mode guarantees:
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `helmtrace scan [chart-path]` | Local render + static analysis; optional live checks, optional Trivy image scan, and opt-in native Kubescape-compatible controls | `-n/--namespace`, `-f/--values`, `--set`, `--live`, `--context`, `--kubeconfig`, `--enable-trivy`, `--trivy-binary`, `--enable-kubescape`, `--fail-on` |
-| `helmtrace analyze [chart-path]` | Analyze rendered chart and/or installed release against live Kubernetes state (read-only) | `--release`, `-n/--namespace`, `--context`, `--kubeconfig`, `-f/--values`, `--set`, `--enable-kubescape`, `--fail-on` |
-| `helmtrace compare [chart-path]` | Compare rendered chart, installed release manifest, and live state | `--release` (required), `-n/--namespace`, `--context`, `--kubeconfig`, `-f/--values`, `--set`, `--enable-kubescape`, `--fail-on` |
-| `helmtrace doctor` | Environment/integration diagnostics (Go/Helm versions, kube context/server, optional Trivy availability and local DB/cache presence, native Kubescape control catalog) | `--context`, `--kubeconfig`, `--trivy-binary` |
+| `helmtrace scan [chart-path]` | Local render + static analysis; optional live checks and optional Trivy image scanning; native Kubernetes security controls always run | `-n/--namespace`, `-f/--values`, `--set`, `--live`, `--context`, `--kubeconfig`, `--image-scan`, `--trivy-binary`, `--fail-on` |
+| `helmtrace analyze [chart-path]` | Analyze rendered chart and/or installed release against live Kubernetes state (read-only); native Kubernetes security controls always run | `--release`, `-n/--namespace`, `--context`, `--kubeconfig`, `-f/--values`, `--set`, `--fail-on` |
+| `helmtrace compare [chart-path]` | Compare rendered chart, installed release manifest, and live state; native Kubernetes security controls always run | `--release` (required), `-n/--namespace`, `--context`, `--kubeconfig`, `-f/--values`, `--set`, `--fail-on` |
+| `helmtrace doctor` | Environment/integration diagnostics (Go/Helm versions, kube context/server, optional Trivy availability and local DB/cache presence, native Kubernetes security control catalog) | `--context`, `--kubeconfig`, `--trivy-binary` |
 | `helmtrace version` | Print version | - |
 
-Global flags: `--no-color`, `--compact`.
+Global flags: `--no-color`, `--compact`, `--verbose`.
 
-The full report starts with a severity summary and finding counts by category, then renders findings as an aligned `SEVERITY | ID | CATEGORY | RESOURCE | TITLE` table. A detailed section after the table keeps description, resource/namespace, evidence, evidence source, verification method/status, confidence, scanner source, rule ID, recommendation, and related findings. Long values wrap rather than truncate; when a terminal is too narrow for the table, findings switch to a stacked layout. `--compact` emits one machine-readable line per finding and check instead.
+The full report starts with a severity summary and finding counts by category, then renders findings as an aligned `SEVERITY | ID | CATEGORY | RESOURCE | TITLE` table. Resource values use the compact `Kind/name` form, with the namespace kept in the detailed section to reduce wrapping. A detailed section after the table keeps description, resource/namespace, evidence, evidence source, verification method/status, confidence, scanner source, rule ID, recommendation, and related findings. Long values wrap rather than truncate; when a terminal is too narrow for the table, findings switch to a stacked layout. By default, check status is a compact completed/skipped/failed summary with actionable skipped-check reasons; `--verbose` prints the full per-check detail. `--compact` emits one machine-readable line per finding and check instead.
 
 The report header shows the effective configuration used for the analysis: chart version, values file paths, and the count of `--set` overrides. Override values themselves are never printed because they can contain secrets.
 
 `--fail-on` accepts `critical`, `high`, `medium` (default), `low`, `info`, or `none`. Incomplete/failed required checks still exit `4` regardless of this setting.
+
+## Image Scanning with Trivy
+
+`--image-scan` is the single user-facing flag for container image scanning. Without it, HelmTrace does not invoke Trivy at all: no version probe, installation, database download, or update is attempted.
+
+```bash
+helmtrace scan ./my-chart --image-scan
+helmtrace scan ./my-chart --image-scan --trivy-binary /opt/trivy/trivy
+```
+
+When enabled:
+1. HelmTrace discovers container images from the rendered manifests. If there are none, the image scan is reported as `not_applicable` before any Trivy installation or database operation.
+2. Trivy is resolved from `--trivy-binary` (when provided), `PATH`, or a previous HelmTrace-managed install under the user cache directory (`os.UserCacheDir()/helmtrace/bin`, for example `~/.cache/helmtrace/bin` on Linux).
+3. If Trivy is missing and stdin is an interactive terminal, HelmTrace asks for confirmation before downloading the official release. The prompt covers both installation and initial database initialization. On confirmation it detects OS/architecture, selects the matching official GitHub release artifact, downloads it, verifies the published SHA-256 checksum, extracts the binary into the user-local directory, and verifies the installation. It does not use sudo or modify system packages.
+4. The vulnerability database is inspected through Trivy's supported metadata (`trivy version --format json`, which reports `UpdatedAt`, `NextUpdate`, and `DownloadedAt`). A current database is used without prompting. A missing database prompts before download. An outdated database prompts before update. Downloads use `trivy image --download-db-only` and stay in Trivy's persistent cache (`TRIVY_CACHE_DIR` or `os.UserCacheDir()/trivy`).
+5. If the user declines an outdated-database update, HelmTrace keeps using the existing database when Trivy accepts it, warns that outdated vulnerability data was used, and includes the database's last-updated timestamp in the report. If Trivy cannot use the cached database, the scan is incomplete.
+6. The actual scan runs with `--scanners vuln,misconfig --skip-db-update --skip-java-db-update` so it cannot trigger an unexpected background update after preflight.
+
+Installation, database, and scanning failures report their actual reason. A declined installation or missing database makes the explicitly requested image scan incomplete rather than clean.
+
+### Non-interactive execution
+
+Piped input, CI, and other non-interactive runs never wait for input and never install or download anything silently. HelmTrace uses an existing usable Trivy installation and cache when available. Missing Trivy or a missing database is reported as an incomplete image scan with an actionable reason. An outdated cached database is used only when Trivy accepts it, with a clear age warning.
+
+## Native Kubernetes Security Controls
+
+Native Kubernetes security controls always run as part of `scan`, `analyze`, and `compare`. They are not optional and there is no enable/disable flag. The engine is a curated, in-process implementation of six Kubescape-compatible control semantics (KS-C-0017, KS-C-0018, KS-C-0034, KS-C-0044, KS-C-0056, KS-C-0062); it is not the complete Kubescape engine or framework. It does not require an external Kubescape binary or download any Kubescape artifacts.
+
+Controls evaluate rendered or release manifests in every applicable workflow. In `analyze` without a chart or release manifest, they evaluate live Kubernetes resources instead, so the same resources are not reported twice. If a control cannot evaluate a workload because required input is unavailable, the check reports the actual limitation or `not_applicable`, never `disabled`.
 
 ## Verification Model
 
@@ -94,8 +124,8 @@ Finding categories are separate from severity and are shared by native analyzers
 - Read-only Kubernetes collection: Pods, Services, EndpointSlices, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs, NetworkPolicies, ServiceAccounts, Roles, RoleBindings.
 - Live selector/backend analysis: HT-LIVE-SVC-001..007 with conservative EndpointSlice/readiness/ownership handling.
 - Drift analysis: HT-DRIFT-001..003, with collection-status and ownership-aware conservatism. Drift requires an installed release (`analyze --release`/`compare`); `scan --live` runs selector/backend live checks only because scan does not establish release ownership.
-- Optional Trivy image scanning (`--enable-trivy`): uses an existing external `trivy` binary, `--skip-db-update --skip-java-db-update`; no silent DB download or binary installation. The adapter also implements the generic `security.Scanner` interface with an explicit image list (`ScanInput.Images`), returning per-image failures as an error so a partial scan is never reported as clean.
-- Opt-in native Kubescape-compatible controls (`--enable-kubescape`): KS-C-0017, KS-C-0018, KS-C-0034, KS-C-0044, KS-C-0056, and KS-C-0062 evaluated directly by HelmTrace against rendered/release manifests, or live-only resources in `analyze` when no chart/release manifest is available. Findings preserve the Kubescape control ID, framework names, severity, resource, namespace, evidence, and remediation. No Kubescape binary, Go library, or framework download is used; findings are attributed to HelmTrace with `KS-` rule IDs and state that Kubescape was not executed.
+- Explicitly requested Trivy image scanning (`--image-scan`): discovers container images from rendered manifests and scans them with `vuln,misconfig`. Trivy is resolved from an explicit `--trivy-binary`, `PATH`, or a previous HelmTrace-managed install. When Trivy is missing and the terminal is interactive, HelmTrace offers a checksum-verified download of the official GitHub release into a user-local directory and initializes the vulnerability database only after confirmation. Database preflight uses Trivy's own `version --format json` metadata; missing or outdated databases trigger confirmation prompts. Scans always run with `--skip-db-update --skip-java-db-update` and the resolved cache directory. A requested image scan that cannot execute is reported as incomplete, never clean. The adapter also implements the generic `security.Scanner` interface with an explicit image list (`ScanInput.Images`), returning per-image failures as an error.
+- Native Kubernetes security controls (always on): KS-C-0017, KS-C-0018, KS-C-0034, KS-C-0044, KS-C-0056, and KS-C-0062 are evaluated directly by HelmTrace against rendered/release manifests in `scan`, `analyze`, and `compare`, or against live-only resources in `analyze` when no chart/release manifest is available. This is a curated native subset of Kubescape-compatible control semantics, not the full Kubescape engine or framework. Findings preserve the Kubescape control ID, framework names, severity, resource, namespace, evidence, and remediation. No Kubescape binary, Go library, or framework download is used; findings are attributed to HelmTrace with `KS-` rule IDs and state that Kubescape was not executed.
 - Terminal report with tool version, target/namespace/mode, effective configuration (chart version, values files, override count), severity summary, category counts, an aligned findings table, a full finding-details section, verification methods, stable finding IDs, related finding IDs, TTY-aware color, and terminal-width-aware layout (falls back to 100 columns when not attached to a terminal).
 
 ## Development
@@ -110,13 +140,13 @@ Integration tests use local fixture charts under `testdata/charts`; they do not 
 
 ## Known Limitations
 
-- **Trivy**: optional image vulnerability/misconfiguration scanning only, through an existing external binary. Direct Trivy Go library integration is not implemented: Trivy exposes a large, fast-moving engine API with its own DB/image/cache lifecycle, and embedding it was not adopted without a verified dependency and compatibility plan. Rendered-manifest config scanning is covered by HelmTrace's native analyzers. Trivy DB/cache must be available per local policy; HelmTrace does not download DBs or install binaries.
-- **Kubescape**: the integration is a native, curated implementation of six Kubescape control semantics, not the full Kubescape engine or framework library. It does not execute the Kubescape binary or import Kubescape packages, and it does not download frameworks. Live API coverage is limited to `analyze` without a chart/release manifest (to avoid duplicate findings); `scan --live` and manifest-based flows use rendered/release manifests.
+- **Trivy**: image scanning requires `--image-scan` and a usable Trivy installation. Direct Trivy Go library integration is not implemented: Trivy exposes a large, fast-moving engine API with its own DB/image/cache lifecycle, and embedding it was not adopted without a verified dependency and compatibility plan. Rendered-manifest config scanning is covered by HelmTrace's native analyzers. HelmTrace can install Trivy only interactively, into a user-local cache directory; it never uses sudo, system packages, or silent downloads. A cached outdated database can still be used after the user declines an update when Trivy accepts it, but the report warns and includes its last-updated timestamp. If Trivy rejects the cached database (for example due to schema incompatibility), the per-image scans fail and the result is incomplete.
+- **Native Kubernetes controls**: the integration is a native, curated implementation of six Kubescape control semantics, not the full Kubescape engine or framework library. It does not execute the Kubescape binary or import Kubescape packages, and it does not download frameworks. Live API coverage is limited to `analyze` without a chart/release manifest (to avoid duplicate findings); `scan --live` and manifest-based flows use rendered/release manifests.
+- **Images**: reference/tag analysis and optional Trivy scanning only. Images are never pulled by HelmTrace itself, and image signatures are not verified.
 - **PVC warning**: HT-PVC-001 only considers rendered manifests. A chart may create storage through Helm hooks, CRDs/operators, or resources not rendered locally, so absence from the inventory is reported as inferred/informational, not as a vulnerability.
 - **Runtime collectors/eBPF**: not integrated. Runtime checks are reported as skipped/not verified.
 - **NetworkPolicy**: static manifest analysis only. Does not prove CNI enforcement, actual traffic reachability, or runtime allow/deny behavior.
 - **RBAC**: static manifest analysis only. Does not evaluate live authorization decisions or effective permissions after aggregation; ClusterRoles/ClusterRoleBindings are analyzed only when present in rendered/release manifests, and live collection is namespace-scoped.
-- **Images**: reference/tag analysis only. Images are not pulled, and vulnerability/signature verification is only available through optional Trivy.
 - **Service exposure**: static declarations only. HelmTrace does not verify firewalls, cloud load balancers, or actual external reachability.
 - **Selector/EndpointSlice**: live analysis is conservative; unresolved targetRefs, unknown readiness, selectorless/manual endpoints, and missing labels may be reported as inconclusive/inferred.
 - **Release ownership**: live drift/release filtering uses strong ownership metadata where available; resources without reliable ownership evidence are handled conservatively and are not claimed as confirmed release drift.

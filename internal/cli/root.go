@@ -66,6 +66,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 
 	var noColor bool
 	var compact bool
+	var verbose bool
 
 	root := &cobra.Command{
 		Use:           "helmtrace",
@@ -77,6 +78,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 
 	root.PersistentFlags().BoolVar(&noColor, "no-color", false, "Disable colored output")
 	root.PersistentFlags().BoolVar(&compact, "compact", false, "Use compact output")
+	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "Show detailed per-check status")
 
 	root.AddCommand(newVersionCommand(opts.Version))
 	root.AddCommand(newScanCommand(opts))

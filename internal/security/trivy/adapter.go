@@ -25,10 +25,12 @@ func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, []
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
-// Adapter runs Trivy CLI as an external scanner. It never silently downloads DBs.
+// Adapter runs Trivy CLI as an external scanner. It never silently downloads
+// DBs: scans always pass --skip-db-update.
 type Adapter struct {
-	Binary string
-	Run    CommandRunner
+	Binary   string
+	CacheDir string
+	Run      CommandRunner
 }
 
 func NewAdapter(binary string) *Adapter {
@@ -62,7 +64,11 @@ func (a *Adapter) ScanImage(ctx context.Context, image string) ([]findings.Findi
 		check.Reason = "image reference is empty"
 		return nil, check
 	}
-	args := []string{"image", "--quiet", "--format", "json", "--scanners", "vuln,misconfig", "--skip-db-update", "--skip-java-db-update", image}
+	args := []string{"image", "--quiet", "--format", "json", "--scanners", "vuln,misconfig", "--skip-db-update", "--skip-java-db-update"}
+	if strings.TrimSpace(a.CacheDir) != "" {
+		args = append(args, "--cache-dir", a.CacheDir)
+	}
+	args = append(args, image)
 	stdout, stderr, err := a.run(ctx, args...)
 	if err != nil {
 		check.Status = classifyTrivyError(err, stderr)
@@ -107,9 +113,9 @@ func trivyReason(status findings.CheckStatus, stderr []byte) string {
 	msg := strings.ToLower(string(stderr))
 	switch {
 	case status == findings.CheckSkipped:
-		return "trivy scanner unavailable or skipped"
+		return "trivy scanner unavailable or skipped; image scanning requires a usable Trivy installation"
 	case strings.Contains(msg, "db") || strings.Contains(msg, "database") || strings.Contains(msg, "cache") || strings.Contains(msg, "download"):
-		return "trivy database/cache unavailable; HelmTrace did not silently download DB. Provide a pre-populated Trivy cache or run Trivy manually per policy."
+		return "trivy database/cache unavailable; image-scan preflight did not produce a usable database. Run interactively with --image-scan to initialize or update it, or provide a populated Trivy cache."
 	default:
 		return "trivy scan failed: " + sanitize(string(stderr))
 	}

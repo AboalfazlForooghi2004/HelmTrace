@@ -28,12 +28,15 @@ func TestWriteFindingsTableColumnsAndValues(t *testing.T) {
 	out := buf.String()
 	for _, want := range []string{
 		"SEVERITY", "ID", "CATEGORY", "RESOURCE", "TITLE",
-		"CRITICAL", "HT-SEC-001", "SECURITY", "Deployment/prod/web", "Container is privileged",
-		"INFO", "HT-PVC-001", "STORAGE", "HelmChart/_cluster/app",
+		"CRITICAL", "HT-SEC-001", "SECURITY", "Deployment/web", "Container is privileged",
+		"INFO", "HT-PVC-001", "STORAGE", "HelmChart/app",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in table output:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "Deployment/prod/web") || strings.Contains(out, "HelmChart/_cluster/app") {
+		t.Fatalf("resource column should not embed the namespace:\n%s", out)
 	}
 }
 

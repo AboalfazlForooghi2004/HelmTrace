@@ -62,12 +62,12 @@ func newDoctorCommand(version string) *cobra.Command {
 			case cachePresent:
 				fmt.Fprintf(cmd.OutOrStdout(), "Trivy DB/cache: present (dir=%s); scans use --skip-db-update --skip-java-db-update\n", cacheDir)
 			default:
-				fmt.Fprintf(cmd.OutOrStdout(), "Trivy DB/cache: not found (dir=%s); HelmTrace does not download DBs, so scans report a DB/cache failure unless a cache is pre-populated\n", cacheDir)
+				fmt.Fprintf(cmd.OutOrStdout(), "Trivy DB/cache: not found (dir=%s); with --image-scan, HelmTrace prompts before initializing the database and reports an incomplete scan in non-interactive execution\n", cacheDir)
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Trivy scope: optional image vulnerability/misconfiguration scan via an existing external binary; direct Go library integration is not implemented and no binary/DB is installed automatically")
+			fmt.Fprintln(cmd.OutOrStdout(), "Trivy scope: optional image vulnerability/misconfiguration scanning with --image-scan. HelmTrace uses an existing Trivy binary or offers a verified user-local install after confirmation; the vulnerability DB is initialized or updated only after confirmation")
 			kubescapeIDs := analyzer.KubescapeControlIDs()
-			fmt.Fprintf(cmd.OutOrStdout(), "Kubescape: native control engine available (%d controls: %s); opt-in with --enable-kubescape\n", len(kubescapeIDs), strings.Join(kubescapeIDs, ","))
-			fmt.Fprintln(cmd.OutOrStdout(), "Kubescape scope: rendered/release manifests, or live-only Kubernetes resources in analyze when no chart/release manifest is available; no Kubescape binary, library, or framework download")
+			fmt.Fprintf(cmd.OutOrStdout(), "Native Kubernetes Security Controls: always on (%d Kubescape-compatible controls: %s)\n", len(kubescapeIDs), strings.Join(kubescapeIDs, ","))
+			fmt.Fprintln(cmd.OutOrStdout(), "Native Kubernetes Security Controls scope: a curated native subset on rendered/release manifests, or live-only resources in analyze when no chart/release manifest is available; no Kubescape binary, library, or framework download")
 			fmt.Fprintln(cmd.OutOrStdout(), "Runtime collectors: not integrated; runtime checks are reported as not verified")
 			return nil
 		},

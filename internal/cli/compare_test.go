@@ -21,7 +21,7 @@ func TestExecuteCompareRequiredLiveSkipped(t *testing.T) {
 		t.Fatalf("expected exit %d, got %d stdout=%s stderr=%s", ExitChecksIncomplete, code, out.String(), errBuf.String())
 	}
 	output := out.String()
-	for _, want := range []string{"helm-render: completed [static]", "kubernetes-client: skipped [kubernetes-api]", "Result: INCOMPLETE"} {
+	for _, want := range []string{"Checks: ", "Live Kubernetes checks — kubernetes client unavailable; live checks not verified", "Result: INCOMPLETE"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("expected output to contain %q, got %q", want, output)
 		}

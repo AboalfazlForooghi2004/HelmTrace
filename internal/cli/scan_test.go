@@ -33,7 +33,8 @@ func TestExecuteScanValuesOverride(t *testing.T) {
 	for _, want := range []string{
 		"HelmTrace Scan Report",
 		"Target: ../../testdata/charts/values-override (ns=default)",
-		"helm-render: completed [static]",
+		"Checks: ",
+		"Trivy — image scan not requested; use --image-scan",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("expected output to contain %q, got %q", want, output)
