@@ -133,6 +133,8 @@ func collectionStatusForKind(checks []findings.CheckResult, kind string) (findin
 
 func collectionCheckNameForKind(kind string) string {
 	switch strings.ToLower(kind) {
+	case "namespace", "namespaces":
+		return "kubernetes-api-namespaces"
 	case "pod", "pods":
 		return "kubernetes-api-pods"
 	case "service", "services":

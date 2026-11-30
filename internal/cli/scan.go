@@ -111,6 +111,9 @@ func newScanCommand(opts Options) *cobra.Command {
 						result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-collect", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "live collection failed", Error: cerr.Error()})
 					} else {
 						for i := range liveRes.Checks {
+							if liveRes.Checks[i].Name == "kubernetes-api-namespaces" {
+								continue
+							}
 							liveRes.Checks[i].Required = true
 						}
 						result.Checks = append(result.Checks, liveRes.Checks...)
@@ -121,7 +124,7 @@ func newScanCommand(opts Options) *cobra.Command {
 						// resource cannot be attributed to this chart. Run only the
 						// ownership-aware live selector analysis.
 						result.Checks = append(result.Checks, findings.CheckResult{Name: "drift-analysis", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "scan mode does not establish release ownership; drift comparison not performed (use analyze --release)"})
-						for _, a := range []analyzer.Analyzer{analyzer.NewLiveSelectorAnalyzer()} {
+						for _, a := range []analyzer.Analyzer{analyzer.NewLiveSelectorAnalyzer(), analyzer.NewLiveNetworkPolicyAnalyzer()} {
 							fs, cs, aerr := a.Analyze(cmd.Context(), aInput)
 							for i := range cs {
 								if shouldPromoteAnalyzerCheck(cs[i]) {
@@ -140,11 +143,22 @@ func newScanCommand(opts Options) *cobra.Command {
 			} else {
 				result.Checks = append(result.Checks,
 					findings.CheckResult{Name: "kubernetes-api-live-state", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "live Kubernetes API verification not performed in static scan; requires a live cluster (use --live, --context, or --kubeconfig)"},
-					findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected in static scan; no runtime evidence available"},
 				)
 			}
-			if liveAttempted || live {
-				result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected; runtime collector not integrated"})
+
+			// Runtime listening-socket correlation. Evidence is only ever loaded
+			// from an exported document produced by a node-level runtime source;
+			// when it is unavailable the analyzer reports skipped checks with the
+			// exact requirement rather than a clean result.
+			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, result.Target.Namespace)
+			result.Checks = append(result.Checks, runtimeChecks...)
+			aInput.RuntimeEvidence = runtimeEvidence
+			aInput.RuntimeReason = runtimeReason
+			if rtFindings, rtChecks, rerr := analyzer.NewRuntimePortAnalyzer().Analyze(cmd.Context(), aInput); rerr != nil {
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-port-analysis", Status: findings.CheckFailed, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime port analysis failed", Error: rerr.Error()})
+			} else {
+				result.Findings = append(result.Findings, rtFindings...)
+				result.Checks = append(result.Checks, rtChecks...)
 			}
 
 			result.Findings = normalizeFindings(result.Findings)
@@ -168,5 +182,6 @@ func newScanCommand(opts Options) *cobra.Command {
 	cmd.Flags().Bool("live", false, "Attempt read-only live Kubernetes checks using kubeconfig")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context for live checks")
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig for live checks")
+	addRuntimeEvidenceFlag(cmd)
 	return cmd
 }

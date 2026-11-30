@@ -112,6 +112,9 @@ func newCompareCommand(opts Options) *cobra.Command {
 			}
 
 			// Live cluster comparison against rendered chart/release intent
+			var liveAllResources []manifest.Resource
+			var liveChecks []findings.CheckResult
+			var collectedLiveInventory *manifest.Inventory
 			client, _, kerr := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
 			if kerr != nil {
 				result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified (provide a valid --kubeconfig or --context)", Error: kerr.Error()})
@@ -122,17 +125,22 @@ func newCompareCommand(opts Options) *cobra.Command {
 					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-collect", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "live collection failed", Error: cerr.Error()})
 				} else {
 					for i := range allLive.Checks {
+						if allLive.Checks[i].Name == "kubernetes-api-namespaces" {
+							continue
+						}
 						allLive.Checks[i].Required = true
 					}
 					result.Checks = append(result.Checks, allLive.Checks...)
 					releaseLive, _, _ := kubernetes.ClassifyReleaseOwnership(allLive.AllResources, release)
-					liveInv := &manifest.Inventory{Namespace: result.Target.Namespace, Resources: releaseLive}
+					liveAllResources = allLive.AllResources
+					liveChecks = allLive.Checks
+					collectedLiveInventory = &manifest.Inventory{Namespace: result.Target.Namespace, Resources: releaseLive}
 					baseInv := renderedInv
 					if releaseInv != nil {
 						baseInv = releaseInv // prefer release manifest as live-comparison baseline when available
 					}
-					liveInput := analyzer.Input{Namespace: result.Target.Namespace, ReleaseName: release, RenderedInventory: baseInv, LiveInventory: liveInv, LiveAllResources: allLive.AllResources, LiveChecks: allLive.Checks}
-					for _, a := range []analyzer.Analyzer{analyzer.NewDriftAnalyzer(), analyzer.NewLiveSelectorAnalyzer()} {
+					liveInput := analyzer.Input{Namespace: result.Target.Namespace, ReleaseName: release, RenderedInventory: baseInv, LiveInventory: collectedLiveInventory, LiveAllResources: liveAllResources, LiveChecks: liveChecks}
+					for _, a := range []analyzer.Analyzer{analyzer.NewDriftAnalyzer(), analyzer.NewLiveSelectorAnalyzer(), analyzer.NewLiveNetworkPolicyAnalyzer()} {
 						fs, cs, aerr := a.Analyze(cmd.Context(), liveInput)
 						for i := range cs {
 							if shouldPromoteAnalyzerCheck(cs[i]) {
@@ -150,7 +158,25 @@ func newCompareCommand(opts Options) *cobra.Command {
 				}
 			}
 
-			result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected; runtime collector not integrated"})
+			// Runtime listening-socket correlation against the rendered/release intent.
+			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, result.Target.Namespace)
+			result.Checks = append(result.Checks, runtimeChecks...)
+			runtimeBaseline := renderedInv
+			if releaseInv != nil {
+				runtimeBaseline = releaseInv
+			}
+			runtimeInput := analyzer.Input{
+				Namespace: result.Target.Namespace, ReleaseName: release,
+				Inventory: renderedInv, RenderedInventory: runtimeBaseline,
+				LiveInventory: collectedLiveInventory, LiveAllResources: liveAllResources, LiveChecks: liveChecks,
+				RuntimeEvidence: runtimeEvidence, RuntimeReason: runtimeReason,
+			}
+			if rtFindings, rtChecks, rerr := analyzer.NewRuntimePortAnalyzer().Analyze(cmd.Context(), runtimeInput); rerr != nil {
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-port-analysis", Status: findings.CheckFailed, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime port analysis failed", Error: rerr.Error()})
+			} else {
+				result.Findings = append(result.Findings, rtFindings...)
+				result.Checks = append(result.Checks, rtChecks...)
+			}
 			result.Findings = normalizeFindings(result.Findings)
 			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
@@ -170,6 +196,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	cmd.Flags().StringArrayP("values", "f", nil, "Specify values files for chart rendering")
 	cmd.Flags().StringArray("set", nil, "Set values for chart rendering")
+	addRuntimeEvidenceFlag(cmd)
 	return cmd
 }
 
@@ -193,6 +220,8 @@ func manifestAsCompletedChecks(inv *manifest.Inventory) []findings.CheckResult {
 
 func collectionCheckNameForKindPublic(kind string) string {
 	switch strings.ToLower(kind) {
+	case "namespace", "namespaces":
+		return "kubernetes-api-namespaces"
 	case "pod", "pods":
 		return "kubernetes-api-pods"
 	case "service", "services":

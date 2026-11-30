@@ -104,6 +104,9 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 			}
 
 			// Live K8s collection is required for analyze mode.
+			var liveAllResources []manifest.Resource
+			var liveChecks []findings.CheckResult
+			var collectedLiveInventory *manifest.Inventory
 			client, _, err := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
 			if err != nil {
 				result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified (provide a valid --kubeconfig or --context)", Error: err.Error()})
@@ -114,6 +117,12 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-collect", Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "live collection failed", Error: colErr.Error()})
 				} else {
 					for i := range allLive.Checks {
+						// Namespace labels are cluster-scoped and optional: when RBAC
+						// denies the list, NetworkPolicy namespaceSelector peers are
+						// reported as unresolved instead of making the whole run fail.
+						if allLive.Checks[i].Name == "kubernetes-api-namespaces" {
+							continue
+						}
 						allLive.Checks[i].Required = true
 					}
 					result.Checks = append(result.Checks, allLive.Checks...)
@@ -122,9 +131,11 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 						releaseLive, _, _ := kubernetes.ClassifyReleaseOwnership(allLive.AllResources, release)
 						liveResources = releaseLive
 					}
-					liveInv := &manifest.Inventory{Namespace: namespace, Resources: liveResources}
-					aInput := analyzer.Input{Namespace: namespace, ReleaseName: release, Inventory: renderedInv, RenderedInventory: renderedInv, LiveInventory: liveInv, LiveAllResources: allLive.AllResources, LiveChecks: allLive.Checks}
-					liveAnalyzers := []analyzer.Analyzer{analyzer.NewLiveSelectorAnalyzer()}
+					liveAllResources = allLive.AllResources
+					liveChecks = allLive.Checks
+					collectedLiveInventory = &manifest.Inventory{Namespace: namespace, Resources: liveResources}
+					aInput := analyzer.Input{Namespace: namespace, ReleaseName: release, Inventory: renderedInv, RenderedInventory: renderedInv, LiveInventory: collectedLiveInventory, LiveAllResources: liveAllResources, LiveChecks: liveChecks}
+					liveAnalyzers := []analyzer.Analyzer{analyzer.NewLiveSelectorAnalyzer(), analyzer.NewLiveNetworkPolicyAnalyzer()}
 					// Native Kubernetes security controls always run. Use the live form
 					// only when no rendered or release-manifest inventory exists, so the
 					// same resources are not reported under two verification methods.
@@ -153,7 +164,23 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 				}
 			}
 
-			result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-observation", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime evidence not collected; runtime collector not integrated"})
+			// Runtime listening-socket correlation. Kubernetes API data alone is not
+			// treated as socket evidence; runtime checks stay skipped with the exact
+			// requirement when no exported evidence is available.
+			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, result.Target.Namespace)
+			result.Checks = append(result.Checks, runtimeChecks...)
+			runtimeInput := analyzer.Input{
+				Namespace: namespace, ReleaseName: release,
+				Inventory: renderedInv, RenderedInventory: renderedInv,
+				LiveInventory: collectedLiveInventory, LiveAllResources: liveAllResources, LiveChecks: liveChecks,
+				RuntimeEvidence: runtimeEvidence, RuntimeReason: runtimeReason,
+			}
+			if rtFindings, rtChecks, rerr := analyzer.NewRuntimePortAnalyzer().Analyze(cmd.Context(), runtimeInput); rerr != nil {
+				result.Checks = append(result.Checks, findings.CheckResult{Name: "runtime-port-analysis", Status: findings.CheckFailed, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime port analysis failed", Error: rerr.Error()})
+			} else {
+				result.Findings = append(result.Findings, rtFindings...)
+				result.Checks = append(result.Checks, rtChecks...)
+			}
 			result.Findings = normalizeFindings(result.Findings)
 			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
@@ -173,5 +200,6 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	cmd.Flags().StringArrayP("values", "f", nil, "Specify values files for chart rendering")
 	cmd.Flags().StringArray("set", nil, "Set values for chart rendering")
+	addRuntimeEvidenceFlag(cmd)
 	return cmd
 }

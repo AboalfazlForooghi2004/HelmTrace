@@ -93,6 +93,7 @@ func (c *Collector) CollectAll(ctx context.Context, namespace string) (*Collecti
 	}
 	fetches := []fetch{
 		{name: "pods", fn: c.collectPods},
+		{name: "namespaces", fn: c.collectNamespaces},
 		{name: "services", fn: c.collectServices},
 		{name: "endpointslices", fn: c.collectEndpointSlices},
 		{name: "deployments", fn: c.collectDeployments},
@@ -309,6 +310,25 @@ func (c *Collector) collectPods(ctx context.Context, ns string) ([]manifest.Reso
 	out := make([]manifest.Resource, 0, len(list.Items))
 	for i := range list.Items {
 		out = append(out, podResource(&list.Items[i]))
+	}
+	return out, nil
+}
+
+// collectNamespaces lists cluster-scoped Namespace objects so live
+// NetworkPolicy peer namespaceSelectors can be resolved against actual
+// namespace labels. Listing namespaces is cluster-scoped; when RBAC denies it
+// the failure is reported as a skipped check and namespace selectors stay
+// unresolved rather than being assumed to match or not match.
+func (c *Collector) collectNamespaces(ctx context.Context, _ string) ([]manifest.Resource, error) {
+	list, err := c.client.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]manifest.Resource, 0, len(list.Items))
+	for i := range list.Items {
+		ns := &list.Items[i]
+		raw := map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": metaRaw(ns.ObjectMeta)}
+		out = append(out, baseResource("v1", "Namespace", "", ns.Name, ns.Labels, ns.Annotations, raw))
 	}
 	return out, nil
 }

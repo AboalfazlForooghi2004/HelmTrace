@@ -18,8 +18,8 @@ func TestScanIntegration_Gate2Fixture(t *testing.T) {
 	for _, want := range []string{
 		"HT-SEC-001", "HT-SEC-004", "HT-SEC-003", "HT-SEC-002", "HT-SEC-009", "HT-SEC-005",
 		"HT-SVC-002", "HT-PORT-001",
-		"kubernetes-api-live-state: skipped [kubernetes-api]",
-		"runtime-observation: skipped [runtime]",
+		"Live Kubernetes checks — live Kubernetes API verification not performed in static scan",
+		"Runtime checks — no runtime evidence source configured; listening-socket checks need an exported socket snapshot",
 		"COMPLETED WITH FINDINGS",
 	} {
 		if !strings.Contains(stdout, want) {
