@@ -41,6 +41,34 @@ func TestExitCodeForResult(t *testing.T) {
 	}
 }
 
+// A dataplane property that the Kubernetes API cannot observe is an optional
+// capability limitation, not a required check failure.
+func TestExitCodeForResultDataplaneLimitationIsNotIncomplete(t *testing.T) {
+	result := findings.AnalysisResult{Checks: []findings.CheckResult{
+		{Name: "live-networkpolicy-analysis", Status: findings.CheckCompleted, Required: true},
+		{Name: "live-networkpolicy-enforcement", Status: findings.CheckSkipped, Required: false, Reason: "dataplane not observable through the Kubernetes API"},
+		{Name: "runtime-evidence", Status: findings.CheckSkipped, Required: false, Reason: "not requested"},
+	}}
+	if got := ExitCodeForResult(result, findings.SeverityHigh); got != ExitSuccess {
+		t.Fatalf("optional limitations must not make live analysis incomplete, got %d", got)
+	}
+	if result.HasIncompleteChecks() {
+		t.Fatal("optional limitations must not be reported as incomplete checks")
+	}
+}
+
+// A required check skipped because its required API access was unavailable still
+// produces the incomplete result.
+func TestExitCodeForResultRequiredAPISkipIsIncomplete(t *testing.T) {
+	result := findings.AnalysisResult{Checks: []findings.CheckResult{
+		{Name: "kubernetes-client", Status: findings.CheckSkipped, Required: true, Reason: "kubernetes client unavailable"},
+		{Name: "live-networkpolicy-enforcement", Status: findings.CheckSkipped, Required: false},
+	}}
+	if got := ExitCodeForResult(result, findings.SeverityHigh); got != ExitChecksIncomplete {
+		t.Fatalf("missing required API access must be incomplete, got %d", got)
+	}
+}
+
 func TestParseFailOn(t *testing.T) {
 	cases := map[string]findings.Severity{
 		"critical": findings.SeverityCritical,

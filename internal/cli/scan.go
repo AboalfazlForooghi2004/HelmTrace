@@ -87,7 +87,6 @@ func newScanCommand(opts Options) *cobra.Command {
 						adapter.CacheDir = prep.CacheDir
 						for _, img := range images {
 							fs, check := adapter.ScanImage(cmd.Context(), img)
-							check.Required = true // the user explicitly requested image scanning
 							result.Checks = append(result.Checks, check)
 							result.Findings = append(result.Findings, fs...)
 						}
@@ -98,9 +97,9 @@ func newScanCommand(opts Options) *cobra.Command {
 			}
 
 			// Optional live K8s checks in scan mode: if kube context/config provided, attempt read-only live checks.
-			liveAttempted := cmd.Flags().Changed("context") || cmd.Flags().Changed("kubeconfig") || cmd.Flags().Changed("live")
 			live, _ := cmd.Flags().GetBool("live")
-			if liveAttempted || live {
+			liveAttempted := cmd.Flags().Changed("context") || cmd.Flags().Changed("kubeconfig") || live
+			if liveAttempted {
 				client, _, kerr := kubernetes.NewClient(kubernetes.ClientConfig{KubeContext: kubeContext, Kubeconfig: kubeconfig})
 				if kerr != nil {
 					result.Checks = append(result.Checks, findings.CheckResult{Name: "kubernetes-client", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "kubernetes client unavailable; live checks not verified (provide a valid --kubeconfig or --context)", Error: kerr.Error()})
@@ -119,6 +118,7 @@ func newScanCommand(opts Options) *cobra.Command {
 						result.Checks = append(result.Checks, liveRes.Checks...)
 						aInput.RenderedInventory = inv
 						aInput.LiveInventory = liveRes.Inventory
+						aInput.LiveAllResources = liveRes.Inventory.Resources
 						aInput.LiveChecks = liveRes.Checks
 						// Scan does not establish release ownership, so a live-only
 						// resource cannot be attributed to this chart. Run only the
@@ -127,9 +127,7 @@ func newScanCommand(opts Options) *cobra.Command {
 						for _, a := range []analyzer.Analyzer{analyzer.NewLiveSelectorAnalyzer(), analyzer.NewLiveNetworkPolicyAnalyzer()} {
 							fs, cs, aerr := a.Analyze(cmd.Context(), aInput)
 							for i := range cs {
-								if shouldPromoteAnalyzerCheck(cs[i]) {
-									cs[i].Required = true
-								}
+								applyAnalyzerCheckPolicy(&cs[i])
 							}
 							if aerr != nil {
 								result.Checks = append(result.Checks, findings.CheckResult{Name: a.Name(), Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "analyzer error", Error: aerr.Error()})
@@ -150,7 +148,7 @@ func newScanCommand(opts Options) *cobra.Command {
 			// from an exported document produced by a node-level runtime source;
 			// when it is unavailable the analyzer reports skipped checks with the
 			// exact requirement rather than a clean result.
-			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, result.Target.Namespace)
+			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, runtimeEvidenceRequest{Namespace: result.Target.Namespace})
 			result.Checks = append(result.Checks, runtimeChecks...)
 			aInput.RuntimeEvidence = runtimeEvidence
 			aInput.RuntimeReason = runtimeReason
@@ -161,6 +159,8 @@ func newScanCommand(opts Options) *cobra.Command {
 				result.Checks = append(result.Checks, rtChecks...)
 			}
 
+			result.Checks = dropSupersededStaticChecks(result.Checks)
+			result.Findings = analyzer.CorrelateLiveEvidence(result.Findings, aInput.LiveAllResources, result.Target.Namespace)
 			result.Findings = normalizeFindings(result.Findings)
 			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
@@ -182,6 +182,6 @@ func newScanCommand(opts Options) *cobra.Command {
 	cmd.Flags().Bool("live", false, "Attempt read-only live Kubernetes checks using kubeconfig")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context for live checks")
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig for live checks")
-	addRuntimeEvidenceFlag(cmd)
+	addRuntimeFlags(cmd)
 	return cmd
 }

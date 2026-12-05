@@ -126,7 +126,7 @@ func (a *SelectorAnalyzer) Analyze(_ context.Context, input Input) ([]findings.F
 
 	checks := []findings.CheckResult{
 		{Name: a.Name(), Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: fmt.Sprintf("analyzed %d rendered Services and %d rendered workload pod templates", len(services), len(workloads))},
-		{Name: "selector-live-backends", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "live Pod label matches and EndpointSlice backends not verified: no Kubernetes API access in static scan"},
+		{Name: "selector-live-backends", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "live Pod label matches and EndpointSlice backends are not verified by static manifest analysis; run analyze with cluster access for live backend evidence"},
 	}
 	return findingsOut, checks, nil
 }

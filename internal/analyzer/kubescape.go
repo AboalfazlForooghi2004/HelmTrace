@@ -42,13 +42,14 @@ func NewKubescapeLiveAnalyzer() *KubescapeLiveAnalyzer {
 func (a *KubescapeLiveAnalyzer) Name() string { return "kubescape-controls-live" }
 
 type kubescapeControlMeta struct {
-	ID          string
-	Name        string
-	Severity    findings.Severity
-	Category    findings.Category
-	Frameworks  []string
-	Description string
-	Remediation string
+	ID           string
+	Name         string
+	FindingTitle string
+	Severity     findings.Severity
+	Category     findings.Category
+	Frameworks   []string
+	Description  string
+	Remediation  string
 }
 
 // kubescapeControls is the fixed catalog this engine implements. IDs, names,
@@ -57,37 +58,37 @@ type kubescapeControlMeta struct {
 // time, so results are reproducible and offline-safe.
 var kubescapeControls = []kubescapeControlMeta{
 	{
-		ID: "C-0017", Name: "Immutable container filesystem", Severity: findings.SeverityLow, Category: findings.CategorySecurity,
+		ID: "C-0017", Name: "Immutable container filesystem", FindingTitle: "Container root filesystem is not read-only", Severity: findings.SeverityLow, Category: findings.CategorySecurity,
 		Frameworks:  []string{"NSA", "AllControls", "WorkloadScan"},
 		Description: "Mutable container filesystems can be abused to inject malicious code or data into containers.",
 		Remediation: "Set securityContext.readOnlyRootFilesystem=true and mount writable volumes only for directories the application must modify.",
 	},
 	{
-		ID: "C-0018", Name: "Configured readiness probe", Severity: findings.SeverityLow, Category: findings.CategoryReliability,
+		ID: "C-0018", Name: "Configured readiness probe", FindingTitle: "Readiness probe is not configured", Severity: findings.SeverityLow, Category: findings.CategoryReliability,
 		Frameworks:  []string{"NSA", "AllControls"},
 		Description: "A container without a readiness probe can receive traffic before it is able to serve it.",
 		Remediation: "Define a readinessProbe appropriate for the container's application and listening port.",
 	},
 	{
-		ID: "C-0034", Name: "Automatic mapping of service account", Severity: findings.SeverityMedium, Category: findings.CategorySecurity,
+		ID: "C-0034", Name: "Automatic mapping of service account", FindingTitle: "Service account token is mounted automatically", Severity: findings.SeverityMedium, Category: findings.CategorySecurity,
 		Frameworks:  []string{"NSA", "AllControls"},
 		Description: "Automatically mounted service account tokens give workloads API credentials they may not need.",
-		Remediation: "Set automountServiceAccountToken=false on the pod or its ServiceAccount unless API access is required.",
+		Remediation: "Set automountServiceAccountToken=false on the pod or its ServiceAccount unless API access is required. An explicitly projected token volume is a separate, deliberate choice and is not the automatic mapping this control reports.",
 	},
 	{
-		ID: "C-0044", Name: "Container hostPort", Severity: findings.SeverityMedium, Category: findings.CategoryNetwork,
+		ID: "C-0044", Name: "Container hostPort", FindingTitle: "Container declares a host port", Severity: findings.SeverityMedium, Category: findings.CategoryNetwork,
 		Frameworks:  []string{"NSA", "AllControls"},
 		Description: "Host ports bind containers directly to the node network and can bypass network policy controls.",
 		Remediation: "Remove hostPort and expose the workload through a Service; if hostPort is required, restrict who can deploy such workloads.",
 	},
 	{
-		ID: "C-0056", Name: "Configured liveness probe", Severity: findings.SeverityLow, Category: findings.CategoryReliability,
+		ID: "C-0056", Name: "Configured liveness probe", FindingTitle: "Liveness probe is not configured", Severity: findings.SeverityLow, Category: findings.CategoryReliability,
 		Frameworks:  []string{"NSA", "AllControls"},
 		Description: "A container without a liveness probe cannot be restarted automatically when its process is stuck.",
 		Remediation: "Define a livenessProbe appropriate for the container's application.",
 	},
 	{
-		ID: "C-0062", Name: "Sudo in container entrypoint", Severity: findings.SeverityMedium, Category: findings.CategorySecurity,
+		ID: "C-0062", Name: "Sudo in container entrypoint", FindingTitle: "Container entrypoint invokes sudo", Severity: findings.SeverityMedium, Category: findings.CategorySecurity,
 		Frameworks:  []string{"AllControls", "DevOpsBest"},
 		Description: "Adding sudo to a container entrypoint can escalate process privileges and access forbidden resources.",
 		Remediation: "Remove sudo from the command line and grant only the specific Linux capabilities the workload needs.",
@@ -126,16 +127,20 @@ func analyzeKubescapeInventory(checkName string, inv *manifest.Inventory, defaul
 		}}, nil
 	}
 
-	// ServiceAccount-level automount settings, keyed by namespace/name, so the
-	// pod check can account for a ServiceAccount defined in the same inventory.
-	saAutomount := map[string]bool{}
+	// ServiceAccount-level automount settings, keyed by namespace/name. A
+	// present ServiceAccount with the field unset is distinct from one that is
+	// absent from the inventory: Kubernetes defaults the field to true.
+	saAutomount := map[string]saAutomountSetting{}
 	for _, r := range inv.Resources {
 		if !strings.EqualFold(r.Kind, "ServiceAccount") {
 			continue
 		}
+		setting := saAutomountSetting{Present: true}
 		if v, ok := boolValue(r.Raw["automountServiceAccountToken"]); ok {
-			saAutomount[namespaceFor(r, defaultNS)+"/"+r.Name] = v
+			setting.Set = true
+			setting.Value = v
 		}
+		saAutomount[namespaceFor(r, defaultNS)+"/"+r.Name] = setting
 	}
 
 	var out []findings.Finding
@@ -152,30 +157,50 @@ func analyzeKubescapeInventory(checkName string, inv *manifest.Inventory, defaul
 		checked++
 		ns := namespaceFor(r, defaultNS)
 
-		// C-0034 (pod level).
+		// C-0034 (effective ServiceAccount token automount). Pod-level explicit
+		// values take precedence, then an explicit ServiceAccount value, then the
+		// Kubernetes default. An explicitly projected token volume is not the
+		// automatic mapping this control reports, so it is never conflated with it.
 		podAutomount, podAutomountSet := boolValue(podSpec["automountServiceAccountToken"])
-		if !podAutomountSet || podAutomount {
-			saName := stringValue(podSpec["serviceAccountName"])
-			if saName == "" {
-				saName = "default"
-			}
-			saValue, saKnown := saAutomount[ns+"/"+saName]
-			switch {
-			case podAutomountSet && podAutomount:
-				out = append(out, kubescapeFinding("C-0034", r, "", defaultNS,
-					fmt.Sprintf("serviceAccount=%s pod.automountServiceAccountToken=true", saName),
-					findings.StatusConfirmed, findings.ConfidenceHigh, method, evidenceType))
-			case saKnown && saValue:
-				out = append(out, kubescapeFinding("C-0034", r, "", defaultNS,
-					fmt.Sprintf("serviceAccount=%s pod.automountServiceAccountToken=<unset> serviceAccount.automountServiceAccountToken=true", saName),
-					findings.StatusConfirmed, findings.ConfidenceHigh, method, evidenceType))
-			case !saKnown:
-				// The ServiceAccount is not part of this inventory (it may be
-				// cluster-provided), so the effective value is not observable.
-				out = append(out, kubescapeFinding("C-0034", r, "", defaultNS,
-					fmt.Sprintf("serviceAccount=%s pod.automountServiceAccountToken=<unset> serviceAccountObject=<not in inventory>", saName),
-					findings.StatusInferred, findings.ConfidenceMedium, method, evidenceType))
-			}
+		saName := stringValue(podSpec["serviceAccountName"])
+		if saName == "" {
+			saName = stringValue(podSpec["serviceAccount"])
+		}
+		if saName == "" {
+			saName = "default"
+		}
+		sa, saKnown := saAutomount[ns+"/"+saName]
+		projected := projectedServiceAccountTokenEvidence(podSpec, pt.Containers)
+		projectedDetail := ""
+		if len(projected) > 0 {
+			projectedDetail = "; explicitProjectedTokenVolume=true (" + strings.Join(projected, "; ") + "); projected token volumes are deliberate mounts and are not automatic mapping"
+		}
+		switch {
+		case podAutomountSet && !podAutomount:
+			// Explicit pod-level false disables automatic mounting. Do not report
+			// automatic mapping, even if an explicit projected token volume exists.
+		case podAutomountSet && podAutomount:
+			out = append(out, kubescapeFinding("C-0034", r, "", defaultNS,
+				fmt.Sprintf("serviceAccount=%s pod.automountServiceAccountToken=true (pod-level override)%s", saName, projectedDetail),
+				findings.StatusConfirmed, findings.ConfidenceHigh, method, evidenceType))
+		case saKnown && sa.Set && sa.Value:
+			out = append(out, kubescapeFinding("C-0034", r, "", defaultNS,
+				fmt.Sprintf("serviceAccount=%s pod.automountServiceAccountToken=<unset> serviceAccount.automountServiceAccountToken=true%s", saName, projectedDetail),
+				findings.StatusConfirmed, findings.ConfidenceHigh, method, evidenceType))
+		case saKnown && !sa.Set:
+			out = append(out, kubescapeFinding("C-0034", r, "", defaultNS,
+				fmt.Sprintf("serviceAccount=%s pod.automountServiceAccountToken=<unset> serviceAccount.automountServiceAccountToken=<unset> effectiveAutomount=true (Kubernetes ServiceAccount default)%s", saName, projectedDetail),
+				findings.StatusConfirmed, findings.ConfidenceHigh, method, evidenceType))
+		case !saKnown:
+			// The ServiceAccount is not part of this inventory (it may be
+			// cluster-provided or the namespace default), so the effective value
+			// is not observable from manifests. Kubernetes defaults it to true,
+			// but an out-of-inventory change cannot be ruled out.
+			out = append(out, kubescapeFinding("C-0034", r, "", defaultNS,
+				fmt.Sprintf("serviceAccount=%s pod.automountServiceAccountToken=<unset> serviceAccountObject=<not in inventory> inferredDefaultAutomount=true (Kubernetes default unless changed outside the analyzed inventory)%s", saName, projectedDetail),
+				findings.StatusInferred, findings.ConfidenceMedium, method, evidenceType))
+		case saKnown && sa.Set && !sa.Value:
+			// Explicit ServiceAccount false disables automatic mounting.
 		}
 
 		for _, c := range pt.Containers {
@@ -252,7 +277,7 @@ func kubescapeFinding(controlID string, r manifest.Resource, container, defaultN
 	res.Container = container
 	return findings.Finding{
 		RuleID:             "KS-" + meta.ID,
-		Title:              meta.Name,
+		Title:              meta.FindingTitle,
 		Severity:           meta.Severity,
 		Category:           category,
 		Source:             "HelmTrace",
@@ -278,6 +303,84 @@ func kubescapeControl(id string) (kubescapeControlMeta, bool) {
 		}
 	}
 	return kubescapeControlMeta{}, false
+}
+
+type saAutomountSetting struct {
+	Present bool
+	Set     bool
+	Value   bool
+}
+
+// projectedServiceAccountTokenEvidence records only safe metadata for explicitly
+// declared projected ServiceAccount token volumes. Token contents are never
+// read: only volume names, projection paths, audiences, expiration, and mount
+// paths are reported.
+func projectedServiceAccountTokenEvidence(podSpec map[string]any, containers []containerSpec) []string {
+	volumes, _ := podSpec["volumes"].([]any)
+	if len(volumes) == 0 {
+		return nil
+	}
+	type tokenVolume struct {
+		name, audience, path string
+		expiration           int
+	}
+	tokens := map[string]tokenVolume{}
+	for _, raw := range volumes {
+		volume, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		projected, ok := volume["projected"].(map[string]any)
+		if !ok {
+			continue
+		}
+		sources, _ := projected["sources"].([]any)
+		for _, rawSource := range sources {
+			source, ok := rawSource.(map[string]any)
+			if !ok {
+				continue
+			}
+			token, ok := source["serviceAccountToken"].(map[string]any)
+			if !ok {
+				continue
+			}
+			tokens[stringValue(volume["name"])] = tokenVolume{
+				name:       stringValue(volume["name"]),
+				audience:   stringValue(token["audience"]),
+				path:       stringValue(token["path"]),
+				expiration: intValue(token["expirationSeconds"]),
+			}
+			break
+		}
+	}
+	if len(tokens) == 0 {
+		return nil
+	}
+	var out []string
+	for _, c := range containers {
+		mounts, _ := c.Raw["volumeMounts"].([]any)
+		for _, rawMount := range mounts {
+			mount, ok := rawMount.(map[string]any)
+			if !ok {
+				continue
+			}
+			tv, ok := tokens[stringValue(mount["name"])]
+			if !ok {
+				continue
+			}
+			out = append(out, fmt.Sprintf("container=%s volume=%s mountPath=%s readOnly=%t audience=%s expirationSeconds=%d tokenPath=%s",
+				c.Name, tv.name, stringValue(mount["mountPath"]), boolTrue(mount["readOnly"]), valueOrUnknown(tv.audience), tv.expiration, valueOrUnknown(tv.path)))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func valueOrUnknown(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "<unset>"
+	}
+	return value
 }
 
 func sudoArgIndex(raw map[string]any) (int, bool) {

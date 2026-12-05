@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -203,13 +204,22 @@ func writeFindingDetails(w io.Writer, sorted []findings.Finding, width int, colo
 type checkSummaryItem struct {
 	label  string
 	reason string
+	count  int
+	names  []string
 }
 
 // writeCheckStatus renders a compact check summary by default and the full
 // per-check detail when verbose output is requested.
+//
+// The header always reports every outcome, including not_applicable, so the
+// printed counts reconcile with the underlying result records.
 func writeCheckStatus(w io.Writer, result findings.AnalysisResult, verbose bool) {
-	completed, skipped, failed := result.CheckCounts()
-	fmt.Fprintf(w, "\nChecks: %d completed · %d skipped · %d failed\n", completed, skipped, failed)
+	completed, skipped, failed, notApplicable := result.CheckCounts()
+	fmt.Fprintf(w, "\nChecks: %d completed · %d skipped · %d failed · %d not applicable (total %d)\n", completed, skipped, failed, notApplicable, len(result.Checks))
+	if !result.ChecksReconcile() {
+		unaccounted := len(result.Checks) - completed - skipped - failed - notApplicable
+		fmt.Fprintf(w, "Checks: WARNING %d record(s) have an unrecognized status and are not counted above\n", unaccounted)
+	}
 	if verbose {
 		writeCheckStatusDetails(w, result)
 		return
@@ -217,15 +227,30 @@ func writeCheckStatus(w io.Writer, result findings.AnalysisResult, verbose bool)
 	if items := summarizeChecks(result.Checks, findings.CheckSkipped); len(items) > 0 {
 		fmt.Fprintln(w, "\nSkipped:")
 		for _, item := range items {
-			fmt.Fprintf(w, "  • %s — %s\n", item.label, item.reason)
+			fmt.Fprintf(w, "  • %s — %s\n", checkSummaryText(item), item.reason)
 		}
 	}
 	if items := summarizeChecks(result.Checks, findings.CheckFailed); len(items) > 0 {
 		fmt.Fprintln(w, "\nFailed:")
 		for _, item := range items {
-			fmt.Fprintf(w, "  • %s — %s\n", item.label, item.reason)
+			fmt.Fprintf(w, "  • %s — %s\n", checkSummaryText(item), item.reason)
 		}
 	}
+	if items := summarizeChecks(result.Checks, findings.CheckNotApplicable); len(items) > 0 {
+		fmt.Fprintln(w, "\nNot applicable:")
+		for _, item := range items {
+			fmt.Fprintf(w, "  • %s — %s\n", checkSummaryText(item), item.reason)
+		}
+	}
+}
+
+// checkSummaryText keeps grouped checks traceable: a label that covers more
+// than one record always lists the individual check names and the count.
+func checkSummaryText(item checkSummaryItem) string {
+	if item.count <= 1 {
+		return item.label
+	}
+	return fmt.Sprintf("%s (%d checks: %s)", item.label, item.count, strings.Join(item.names, ", "))
 }
 
 func writeCheckStatusDetails(w io.Writer, result findings.AnalysisResult) {
@@ -250,11 +275,13 @@ func writeCheckStatusDetails(w io.Writer, result findings.AnalysisResult) {
 	}
 }
 
-// summarizeChecks groups checks with the same user-facing label so the default
-// report stays short even when many low-level checks share one prerequisite.
+// summarizeChecks groups checks that share both a user-facing label and a
+// reason. Checks with different reasons are never collapsed together, so the
+// distinct causes (not requested, not supplied, unavailable, unsafe, unsupported
+// field) stay individually readable.
 func summarizeChecks(checks []findings.CheckResult, status findings.CheckStatus) []checkSummaryItem {
 	var out []checkSummaryItem
-	seen := map[string]bool{}
+	index := map[string]int{}
 	for _, c := range sortChecks(checks) {
 		if c.Status != status {
 			continue
@@ -263,10 +290,6 @@ func summarizeChecks(checks []findings.CheckResult, status findings.CheckStatus)
 			continue
 		}
 		label := checkSummaryLabel(c)
-		if seen[label] {
-			continue
-		}
-		seen[label] = true
 		reason := sanitize(c.Reason)
 		if reason == "" {
 			reason = string(status)
@@ -274,23 +297,31 @@ func summarizeChecks(checks []findings.CheckResult, status findings.CheckStatus)
 		if status == findings.CheckFailed && c.Error != "" {
 			reason += " (" + sanitize(c.Error) + ")"
 		}
-		out = append(out, checkSummaryItem{label: label, reason: reason})
+		key := label + "\x00" + reason
+		if i, ok := index[key]; ok {
+			out[i].count++
+			out[i].names = append(out[i].names, c.Name)
+			continue
+		}
+		index[key] = len(out)
+		out = append(out, checkSummaryItem{label: label, reason: reason, count: 1, names: []string{c.Name}})
 	}
 	return out
 }
 
-// isImportantSkippedCheck hides low-level coverage limitations from the default
-// summary. Required skips and optional integrations/live/runtime prerequisites
-// remain visible because they affect how the result should be interpreted.
+// isImportantSkippedCheck hides only internal per-resource detail records from
+// the default summary. Scope reductions (chart render, live backends, runtime
+// listening) and every other skipped check stay visible, because hiding them
+// changes how the result should be interpreted.
 func isImportantSkippedCheck(c findings.CheckResult) bool {
 	if c.Required {
 		return true
 	}
 	switch c.Name {
-	case "hooks-coverage", "crds-coverage", "selector-live-backends", "port-runtime-listening", "helm-render":
+	case "hooks-coverage", "crds-coverage":
 		return false
 	}
-	if c.Name == "drift-analysis" || strings.HasPrefix(c.Name, "drift-kind-") || strings.HasPrefix(c.Name, "chart-release-drift") {
+	if strings.HasPrefix(c.Name, "drift-kind-") || strings.HasPrefix(c.Name, "chart-release-drift-kind-") {
 		return false
 	}
 	return true
@@ -298,26 +329,70 @@ func isImportantSkippedCheck(c findings.CheckResult) bool {
 
 func checkSummaryLabel(c findings.CheckResult) string {
 	name := c.Name
-	switch {
-	case name == "kubescape-controls" || strings.HasPrefix(name, "kubescape-controls-"):
+	for _, prefix := range []string{"release-live-", "chart-release-"} {
+		if strings.HasPrefix(name, prefix) && !isCompareOnlyCheck(name) {
+			name = strings.TrimPrefix(name, prefix)
+		}
+	}
+	switch name {
+	case "kubescape-controls", "kubescape-controls-live", "kubescape-controls-manifest":
 		return "Native Kubernetes Security Controls"
-	case name == "trivy" || name == "trivy-install" || name == "trivy-database" || strings.HasPrefix(name, "trivy:") || strings.HasPrefix(name, "trivy-image:"):
+	case "trivy", "trivy-install", "trivy-database":
 		return "Trivy"
-	case name == "drift-analysis" || strings.HasPrefix(name, "drift-kind-"):
+	case "drift-analysis":
+		return "Drift analysis"
+	case "helm-release":
+		return "Helm release"
+	case "release-manifest":
+		return "Release manifest"
+	case "helm-render":
+		return "Chart render"
+	case "selector-live-backends":
+		return "Live selector backends"
+	case "port-runtime-listening":
+		return "Runtime listening ports"
+	case "live-networkpolicy-enforcement":
+		return "NetworkPolicy enforcement (CNI datapath)"
+	case "runtime-evidence":
+		return "Runtime evidence"
+	case "runtime-port-analysis":
+		return "Runtime port analysis"
+	case "runtime-port-missing-listeners":
+		return "Runtime declared-port listeners"
+	case "runtime-port-dynamics":
+		return "Runtime listener changes"
+	case "runtime-native", "runtime-native-capabilities", "runtime-native-coverage":
+		return "Native runtime collection"
+	case "runtime-observation":
+		return "Runtime checks"
+	}
+	switch {
+	case strings.HasPrefix(name, "trivy:") || strings.HasPrefix(name, "trivy-image:"):
+		return "Trivy"
+	case strings.HasPrefix(name, "drift-kind-"):
 		return "Drift analysis"
 	case strings.HasPrefix(name, "chart-release-"):
 		return "Chart vs release"
-	case name == "helm-release":
-		return "Helm release"
-	case name == "release-manifest":
-		return "Release manifest"
-	case c.VerificationMethod == findings.VerificationRuntime || name == "runtime-observation" || strings.Contains(name, "runtime"):
+	case c.VerificationMethod == findings.VerificationRuntime:
 		return "Runtime checks"
 	case c.VerificationMethod == findings.VerificationKubernetesAPI || strings.HasPrefix(name, "kubernetes-") || strings.HasPrefix(name, "live-") || strings.HasPrefix(name, "release-live-"):
 		return "Live Kubernetes checks"
 	default:
 		return humanizeCheckName(name)
 	}
+}
+
+// isCompareOnlyCheck reports chart-vs-release comparison records, whose names
+// already carry the comparison prefix and must not be stripped before labeling.
+func isCompareOnlyCheck(name string) bool {
+	return strings.HasPrefix(name, "chart-release-drift") || strings.HasPrefix(name, "chart-release-manifest-")
+}
+
+func checkCountLabel(n int) string {
+	if n == 1 {
+		return "1 check"
+	}
+	return fmt.Sprintf("%d checks", n)
 }
 
 func humanizeCheckName(name string) string {
@@ -419,27 +494,76 @@ func severityColorForLabel(label string) string {
 	}
 }
 
+// verificationSummary reports one entry per verification mode. A flat list of
+// mode names implied that every listed mode had run, even when a mode only
+// produced skipped records; per-mode state makes scope and limitations explicit.
 func verificationSummary(result findings.AnalysisResult) string {
-	set := map[string]bool{}
+	type modeState struct {
+		completed     int
+		failed        int
+		skipped       int
+		notApplicable int
+		findings      int
+	}
+	modes := map[findings.VerificationMethod]*modeState{}
+	stateFor := func(m findings.VerificationMethod) *modeState {
+		s := modes[m]
+		if s == nil {
+			s = &modeState{}
+			modes[m] = s
+		}
+		return s
+	}
+	for _, c := range result.Checks {
+		if c.VerificationMethod == "" {
+			continue
+		}
+		s := stateFor(c.VerificationMethod)
+		switch c.Status {
+		case findings.CheckCompleted:
+			s.completed++
+		case findings.CheckFailed:
+			s.failed++
+		case findings.CheckSkipped:
+			s.skipped++
+		case findings.CheckNotApplicable:
+			s.notApplicable++
+		}
+	}
 	for _, f := range result.Findings {
 		if f.VerificationMethod != "" {
-			set[string(f.VerificationMethod)] = true
+			stateFor(f.VerificationMethod).findings++
+		}
+	}
+	if len(modes) == 0 {
+		return "none"
+	}
+
+	var parts []string
+	for _, m := range []findings.VerificationMethod{findings.VerificationStatic, findings.VerificationKubernetesAPI, findings.VerificationRuntime} {
+		s := modes[m]
+		switch {
+		case s == nil:
+			parts = append(parts, string(m)+"=not performed")
+		case s.completed > 0:
+			parts = append(parts, fmt.Sprintf("%s=completed (%s)", m, checkCountLabel(s.completed)))
+		case s.findings > 0:
+			parts = append(parts, fmt.Sprintf("%s=completed (findings only)", m))
+		case s.failed > 0:
+			parts = append(parts, string(m)+"=failed")
+		case s.skipped > 0:
+			parts = append(parts, string(m)+"=not verified")
+		default:
+			parts = append(parts, string(m)+"=not applicable")
 		}
 	}
 	for _, c := range result.Checks {
-		if c.Status == findings.CheckCompleted && c.VerificationMethod != "" {
-			set[string(c.VerificationMethod)] = true
+		if c.Name == "live-networkpolicy-enforcement" && c.Status != findings.CheckCompleted {
+			parts = append(parts, "dataplane-enforcement=not verified")
+			break
 		}
 	}
-	if len(set) == 0 {
-		return "none"
-	}
-	methods := make([]string, 0, len(set))
-	for m := range set {
-		methods = append(methods, m)
-	}
-	sort.Strings(methods)
-	return strings.Join(methods, ", ")
+	return strings.Join(parts, ", ")
 }
 
 func runtimeEvidenceSummary(result findings.AnalysisResult) string {
@@ -511,8 +635,7 @@ func writeWrapped(w io.Writer, prefix, value string, width int) {
 
 func (r *TerminalReporter) renderCompact(w io.Writer, result findings.AnalysisResult) error {
 	s := result.Summarize()
-	completed, skipped, failed := result.CheckCounts()
-	notApplicable := len(result.Checks) - completed - skipped - failed
+	completed, skipped, failed, notApplicable := result.CheckCounts()
 	fmt.Fprintf(w, "target=%s chart_version=%q values_files=%d set_overrides=%d findings=%d critical=%d high=%d medium=%d low=%d info=%d checks=%d completed=%d skipped=%d failed=%d not_applicable=%d\n",
 		targetString(result.Target), sanitize(result.Target.ChartVersion), len(result.Target.ValuesFiles), result.Target.SetOverrides, len(result.Findings), s.Critical, s.High, s.Medium, s.Low, s.Info, len(result.Checks), completed, skipped, failed, notApplicable)
 	for _, f := range sortFindings(result.Findings) {
@@ -520,7 +643,14 @@ func (r *TerminalReporter) renderCompact(w io.Writer, result findings.AnalysisRe
 			f.Severity, f.RuleID, f.Category.Label(), tableResource(f.Resource), valueOrDefault(f.Resource.Namespace, "_cluster"), f.VerificationMethod, f.VerificationStatus, sanitize(f.Title))
 	}
 	for _, c := range sortChecks(result.Checks) {
+		if c.Error != "" {
+			fmt.Fprintf(w, "check name=%s status=%s verification=%s reason=%q error=%q\n", c.Name, c.Status, c.VerificationMethod, sanitize(c.Reason), sanitize(c.Error))
+			continue
+		}
 		fmt.Fprintf(w, "check name=%s status=%s verification=%s reason=%q\n", c.Name, c.Status, c.VerificationMethod, sanitize(c.Reason))
+	}
+	if !result.ChecksReconcile() {
+		fmt.Fprintf(w, "checks_warning unrecognized_status_records=%d\n", len(result.Checks)-completed-skipped-failed-notApplicable)
 	}
 	if result.HasIncompleteOrFailedChecks() {
 		fmt.Fprintln(w, "result=incomplete")
@@ -640,25 +770,55 @@ func valueOrDefault(v, def string) string {
 	return v
 }
 
+var (
+	// Match complete credential key names, not arbitrary substrings. The key
+	// boundary prevents unrelated camelCase fields such as
+	// automountServiceAccountToken from being treated as a token credential,
+	// while still matching underscore-delimited names such as db_password.
+	sensitiveAssignmentPattern = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth[_-]?token|client[_-]?secret|secret[_-]?key)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;)\]}]+)`)
+	authorizationPattern       = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*)([^\r\n,;]+)`)
+)
+
 func sanitize(s string) string {
 	// Conservative redaction for common secret-like patterns in evidence/descriptions.
 	replacer := strings.NewReplacer("\n", " ", "\r", " ", "\t", " ")
 	s = replacer.Replace(s)
-	// Mask obvious key=value secret material.
-	lower := strings.ToLower(s)
-	for _, k := range []string{"password=", "token=", "secret=", "apikey=", "api_key="} {
-		if idx := strings.Index(lower, k); idx >= 0 {
-			// mask until whitespace or end
-			start := idx + len(k)
-			end := start
-			for end < len(s) && !strings.ContainsRune(" ,;)", rune(s[end])) {
-				end++
-			}
-			if end > start {
-				s = s[:start] + "[REDACTED]" + s[end:]
-				lower = strings.ToLower(s)
-			}
+	s = authorizationPattern.ReplaceAllStringFunc(s, func(match string) string {
+		parts := authorizationPattern.FindStringSubmatch(match)
+		if len(parts) < 3 || isSafeRedactionValue(parts[2]) {
+			return match
 		}
-	}
+		return parts[1] + "[REDACTED]"
+	})
+	s = sensitiveAssignmentPattern.ReplaceAllStringFunc(s, func(match string) string {
+		parts := sensitiveAssignmentPattern.FindStringSubmatch(match)
+		if len(parts) < 5 {
+			return match
+		}
+		value := strings.TrimSpace(parts[4])
+		if isSafeRedactionValue(value) {
+			return match
+		}
+		quote := ""
+		switch {
+		case strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`):
+			quote = `"`
+		case strings.HasPrefix(value, `'`) && strings.HasSuffix(value, `'`):
+			quote = `'`
+		}
+		return parts[1] + parts[2] + parts[3] + quote + "[REDACTED]" + quote
+	})
 	return strings.TrimSpace(s)
+}
+
+// isSafeRedactionValue keeps configuration booleans and explicit unset markers
+// visible. They are not credential material, and hiding them distorts evidence
+// such as automountServiceAccountToken=false.
+func isSafeRedactionValue(value string) bool {
+	value = strings.TrimSpace(strings.Trim(value, `"'`))
+	switch strings.ToLower(value) {
+	case "", "true", "false", "<unset>", "unset", "null", "nil", "none", "-":
+		return true
+	}
+	return value == "[REDACTED]" || strings.HasPrefix(value, "[REDACTED")
 }

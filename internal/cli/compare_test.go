@@ -27,3 +27,31 @@ func TestExecuteCompareRequiredLiveSkipped(t *testing.T) {
 		}
 	}
 }
+
+func TestExecuteCompareUsesReleaseNameForRendering(t *testing.T) {
+	chart := writeReleaseChart(t)
+	var out, errBuf bytes.Buffer
+	Execute([]string{"compare", chart, "--release", "custom-rel", "-n", "default", "--kubeconfig", "/definitely/missing/kubeconfig"}, &out, &errBuf)
+	// The compact finding table wraps long resource names at the terminal width,
+	// so assert on the rendered finding identity, which is printed unwrapped.
+	if !strings.Contains(out.String(), "HT-SEC-001:apps-v1:Deployment:default:custom-rel-app:app:static") {
+		t.Fatalf("rendered release name must be used, got %q", out.String())
+	}
+	if strings.Contains(out.String(), "default:helmtrace-release-app") {
+		t.Fatalf("default release name leaked into rendering: %q", out.String())
+	}
+}
+
+func TestExecuteScanLiveFalseDoesNotAttemptLiveChecks(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := Execute([]string{"scan", "../../testdata/charts/valid", "--live=false"}, &out, &errBuf)
+	if code == ExitChecksIncomplete {
+		t.Fatalf("--live=false must not make live checks required: %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if strings.Contains(out.String(), "kubernetes client unavailable") {
+		t.Fatalf("--live=false attempted live collection: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "live Kubernetes API verification not performed") {
+		t.Fatalf("expected explicit static-scan live skip, got %q", out.String())
+	}
+}

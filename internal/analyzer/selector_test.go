@@ -54,6 +54,22 @@ func TestSelectorAnalyzer_MultiWorkload(t *testing.T) {
 	}
 }
 
+// A Service that selects exactly one rendered workload is the negative control
+// for HT-SVC-003: a single intended backend must not be reported as ambiguity.
+func TestSelectorAnalyzer_SingleWorkloadNotReportedAsAmbiguous(t *testing.T) {
+	inv := &manifest.Inventory{Resources: []manifest.Resource{
+		svc("svc-a", "ns", map[string]string{"app": "web"}),
+		deploy("dep-a", "ns", map[string]string{"app": "web"}),
+	}}
+	fnds, _, err := NewSelectorAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRule(fnds, "HT-SVC-002") || hasRule(fnds, "HT-SVC-003") {
+		t.Fatalf("a Service selecting one matching workload must not be reported as no-match or ambiguous: %+v", fnds)
+	}
+}
+
 func TestSelectorAnalyzer_EmptySelector(t *testing.T) {
 	inv := &manifest.Inventory{Resources: []manifest.Resource{svc("svc-a", "ns", map[string]string{})}}
 	fnds, _, err := NewSelectorAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})

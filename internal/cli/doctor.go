@@ -68,7 +68,7 @@ func newDoctorCommand(version string) *cobra.Command {
 			kubescapeIDs := analyzer.KubescapeControlIDs()
 			fmt.Fprintf(cmd.OutOrStdout(), "Native Kubernetes Security Controls: always on (%d Kubescape-compatible controls: %s)\n", len(kubescapeIDs), strings.Join(kubescapeIDs, ","))
 			fmt.Fprintln(cmd.OutOrStdout(), "Native Kubernetes Security Controls scope: a curated native subset on rendered/release manifests, or live-only resources in analyze when no chart/release manifest is available; no Kubescape binary, library, or framework download")
-			fmt.Fprintln(cmd.OutOrStdout(), "Runtime collectors: not integrated; runtime checks are reported as not verified")
+			fmt.Fprintln(cmd.OutOrStdout(), "Runtime collectors: native collection is available with --runtime-native (read-only pods/exec into existing Pods; requires pods/exec permission; creates no Kubernetes resources); exported socket evidence with --runtime-evidence <file> remains supported")
 			return nil
 		},
 	}

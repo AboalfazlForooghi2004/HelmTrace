@@ -117,3 +117,17 @@ func TestNetworkPolicyAnalyzer_NamespaceIsolation(t *testing.T) {
 		t.Fatalf("policy in other namespace must not cover workload: %+v", fs)
 	}
 }
+
+func TestNetworkPolicyAnalyzer_EmptyNamespaceSelectorIsResolvedStatically(t *testing.T) {
+	np := networkPolicy("np", "ns", map[string]any{"matchLabels": map[string]any{"app": "web"}}, []string{"Ingress", "Egress"},
+		[]any{map[string]any{"from": []any{map[string]any{"namespaceSelector": map[string]any{}}}, "ports": []any{map[string]any{"port": 80}}}},
+		[]any{map[string]any{"to": []any{map[string]any{"namespaceSelector": map[string]any{}}}, "ports": []any{map[string]any{"port": 80}}}})
+	inv := &manifest.Inventory{Resources: []manifest.Resource{np, deploy("web", "ns", map[string]string{"app": "web"})}}
+	fs, _, err := NewNetworkPolicyAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: inv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRule(fs, "HT-NETPOL-005") {
+		t.Fatalf("empty namespaceSelector matches every namespace and must not be reported unresolved: %+v", fs)
+	}
+}

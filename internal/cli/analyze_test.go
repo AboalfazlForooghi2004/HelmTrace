@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -28,5 +30,52 @@ func TestExecuteAnalyzeWithChartRequiredLiveSkipped(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Fatalf("expected output to contain %q, got %q", want, output)
 		}
+	}
+}
+
+func writeReleaseChart(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "templates"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Chart.yaml"), []byte("apiVersion: v2\nname: release-chart\nversion: 0.1.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "templates", "deployment.yaml"), []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-app
+spec:
+  selector:
+    matchLabels:
+      app: test
+  template:
+    metadata:
+      labels:
+        app: test
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.25
+          securityContext:
+            privileged: true
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestExecuteAnalyzeUsesReleaseNameForRendering(t *testing.T) {
+	chart := writeReleaseChart(t)
+	var out, errBuf bytes.Buffer
+	Execute([]string{"analyze", chart, "--release", "custom-rel", "-n", "default", "--kubeconfig", "/definitely/missing/kubeconfig"}, &out, &errBuf)
+	// The compact finding table wraps long resource names at the terminal width,
+	// so assert on the rendered finding identity, which is printed unwrapped.
+	if !strings.Contains(out.String(), "HT-SEC-001:apps-v1:Deployment:default:custom-rel-app:app:static") {
+		t.Fatalf("rendered release name must be used, got %q", out.String())
+	}
+	if strings.Contains(out.String(), "default:helmtrace-release-app") {
+		t.Fatalf("default release name leaked into rendering: %q", out.String())
 	}
 }

@@ -150,3 +150,74 @@ func TestLoadEvidenceFileMissing(t *testing.T) {
 		t.Fatal("expected error for missing evidence file")
 	}
 }
+
+func TestParseEvidenceNormalizesIPv4MappedAddresses(t *testing.T) {
+	ev, _, err := ParseEvidence([]byte(`source: test
+samples:
+  - id: s1
+    observations:
+      - podName: app
+        port: 8080
+        kind: listener
+        localAddress: "::ffff:127.0.0.1"
+      - podName: app
+        port: 8080
+        kind: listener
+        localAddress: "127.0.0.1"
+`), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := ev.Observations()
+	if len(obs) != 1 {
+		t.Fatalf("IPv4-mapped duplicate must collapse, got %+v", obs)
+	}
+	if obs[0].LocalAddress != "127.0.0.1" {
+		t.Fatalf("expected canonical IPv4 address, got %q", obs[0].LocalAddress)
+	}
+}
+
+func TestParseEvidenceKeepsDuplicateSampleIDsDistinct(t *testing.T) {
+	ev, warnings, err := ParseEvidence([]byte(`source: test
+samples:
+  - id: s1
+    observations:
+      - podName: app
+        port: 8080
+        kind: listener
+  - id: s1
+    observations:
+      - podName: app
+        port: 9090
+        kind: listener
+`), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ev.Samples) != 2 || ev.Samples[0].ID == ev.Samples[1].ID {
+		t.Fatalf("duplicate sample ids must be made distinct: %+v", ev.Samples)
+	}
+	if len(warnings) == 0 {
+		t.Fatal("duplicate sample id should produce a warning")
+	}
+	for _, s := range ev.Samples {
+		if len(s.Observations) != 1 {
+			t.Fatalf("expected one observation per sample, got %+v", s)
+		}
+		if s.Observations[0].SampleID != s.ID {
+			t.Fatalf("observation must use its sample's unique id: sample=%q observation=%+v", s.ID, s.Observations[0])
+		}
+	}
+}
+
+func TestClassifySocketExplicitClientWinsOverListenState(t *testing.T) {
+	if kind, ok := classifySocket(SocketClient, "LISTEN"); !ok || kind != SocketClient {
+		t.Fatalf("explicit client kind must win, got %q %v", kind, ok)
+	}
+	if kind, ok := classifySocket("", "LISTEN"); !ok || kind != SocketListener {
+		t.Fatalf("state LISTEN with no kind must be a listener, got %q %v", kind, ok)
+	}
+	if _, ok := classifySocket("", "UNKNOWN"); ok {
+		t.Fatal("ambiguous observation must be skipped")
+	}
+}

@@ -30,7 +30,13 @@ func TestExecuteScanImageScanMissingTrivyNonInteractive(t *testing.T) {
 		t.Fatalf("expected exit %d, got %d stdout=%s stderr=%s", ExitChecksIncomplete, code, out.String(), errBuf.String())
 	}
 	output := out.String()
-	for _, want := range []string{"Trivy — ", "interactive installation is unavailable in non-interactive execution", "Result: INCOMPLETE"} {
+	// The summary groups checks that share a label and a reason, but it always
+	// names every grouped record. Both trivy and trivy-install failed for the
+	// same explicitly requested scan, so they stay traceable in the label.
+	for _, want := range []string{
+		"Trivy (2 checks: trivy, trivy-install) — Trivy is not installed; interactive installation is unavailable in non-interactive execution.",
+		"Result: INCOMPLETE",
+	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("expected output to contain %q, got %q", want, output)
 		}

@@ -450,6 +450,9 @@ func (c *Collector) collectServiceAccounts(ctx context.Context, ns string) ([]ma
 	for i := range list.Items {
 		sa := &list.Items[i]
 		raw := map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": metaRaw(sa.ObjectMeta)}
+		if sa.AutomountServiceAccountToken != nil {
+			raw["automountServiceAccountToken"] = *sa.AutomountServiceAccountToken
+		}
 		out = append(out, baseResource("v1", "ServiceAccount", sa.Namespace, sa.Name, sa.Labels, sa.Annotations, raw))
 	}
 	return out, nil
@@ -490,6 +493,9 @@ func baseResource(apiVersion, kind, ns, name string, labels, annotations map[str
 
 func metaRaw(m metav1.ObjectMeta) map[string]any {
 	raw := map[string]any{"name": m.Name, "namespace": m.Namespace}
+	if m.UID != "" {
+		raw["uid"] = string(m.UID)
+	}
 	if len(m.Labels) > 0 {
 		raw["labels"] = stringAnyMap(m.Labels)
 	}
@@ -499,7 +505,20 @@ func metaRaw(m metav1.ObjectMeta) map[string]any {
 	if len(m.OwnerReferences) > 0 {
 		refs := make([]any, 0, len(m.OwnerReferences))
 		for _, ref := range m.OwnerReferences {
-			refs = append(refs, map[string]any{"apiVersion": ref.APIVersion, "kind": ref.Kind, "name": ref.Name})
+			rm := map[string]any{"apiVersion": ref.APIVersion, "kind": ref.Kind, "name": ref.Name}
+			// uid and controller are required to resolve Pod -> ReplicaSet ->
+			// Deployment ownership and to detect name reuse after recreation.
+			// Both come from objects already listed; no extra API call is made.
+			if ref.UID != "" {
+				rm["uid"] = string(ref.UID)
+			}
+			if ref.Controller != nil {
+				rm["controller"] = *ref.Controller
+			}
+			if ref.BlockOwnerDeletion != nil {
+				rm["blockOwnerDeletion"] = *ref.BlockOwnerDeletion
+			}
+			refs = append(refs, rm)
 		}
 		raw["ownerReferences"] = refs
 	}
@@ -558,8 +577,16 @@ func endpointSliceResource(es *discoveryv1.EndpointSlice) manifest.Resource {
 		if e.TargetRef != nil {
 			ep["targetRef"] = map[string]any{"kind": e.TargetRef.Kind, "name": e.TargetRef.Name, "namespace": e.TargetRef.Namespace}
 		}
+		// Readiness is tri-state. An absent ready condition is left absent so
+		// analyzers can treat it as unknown instead of confirmed ready.
 		if e.Conditions.Ready != nil {
 			ep["ready"] = *e.Conditions.Ready
+		}
+		if e.Conditions.Serving != nil {
+			ep["serving"] = *e.Conditions.Serving
+		}
+		if e.Conditions.Terminating != nil {
+			ep["terminating"] = *e.Conditions.Terminating
 		}
 		eps = append(eps, ep)
 	}
@@ -608,12 +635,37 @@ func podSpecRaw(spec corev1.PodSpec) map[string]any {
 	if spec.ServiceAccountName != "" {
 		raw["serviceAccountName"] = spec.ServiceAccountName
 	}
+	if spec.DeprecatedServiceAccount != "" {
+		raw["serviceAccount"] = spec.DeprecatedServiceAccount
+	}
+	if spec.AutomountServiceAccountToken != nil {
+		raw["automountServiceAccountToken"] = *spec.AutomountServiceAccountToken
+	}
 	if len(spec.Volumes) > 0 {
 		vols := []any{}
 		for _, v := range spec.Volumes {
 			vm := map[string]any{"name": v.Name}
 			if v.HostPath != nil {
 				vm["hostPath"] = map[string]any{"path": v.HostPath.Path}
+			}
+			if v.Projected != nil {
+				sources := []any{}
+				for _, source := range v.Projected.Sources {
+					if source.ServiceAccountToken == nil {
+						continue
+					}
+					token := map[string]any{"path": source.ServiceAccountToken.Path}
+					if source.ServiceAccountToken.Audience != "" {
+						token["audience"] = source.ServiceAccountToken.Audience
+					}
+					if source.ServiceAccountToken.ExpirationSeconds != nil {
+						token["expirationSeconds"] = *source.ServiceAccountToken.ExpirationSeconds
+					}
+					sources = append(sources, map[string]any{"serviceAccountToken": token})
+				}
+				if len(sources) > 0 {
+					vm["projected"] = map[string]any{"sources": sources}
+				}
 			}
 			vols = append(vols, vm)
 		}
@@ -663,6 +715,15 @@ func containerRaw(c corev1.Container) map[string]any {
 			env = append(env, em)
 		}
 		m["env"] = env
+	}
+	if len(c.VolumeMounts) > 0 {
+		mounts := []any{}
+		for _, mount := range c.VolumeMounts {
+			mounts = append(mounts, map[string]any{
+				"name": mount.Name, "mountPath": mount.MountPath, "readOnly": mount.ReadOnly,
+			})
+		}
+		m["volumeMounts"] = mounts
 	}
 	return m
 }

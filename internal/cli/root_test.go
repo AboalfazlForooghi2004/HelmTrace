@@ -46,7 +46,7 @@ func TestExecuteScanValidChart(t *testing.T) {
 		"Result: COMPLETED WITH FINDINGS",
 		"KS-C-0034",
 		"Live Kubernetes checks — ",
-		"Runtime checks — ",
+		"Runtime evidence — ",
 		"Trivy — image scan not requested; use --image-scan",
 	} {
 		if !strings.Contains(output, want) {
@@ -88,5 +88,16 @@ func TestExecuteScanFailOnNone(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Result: COMPLETED WITH FINDINGS") {
 		t.Fatalf("expected findings report, got %q", out.String())
+	}
+}
+
+func TestExecuteFlagParseErrorPrintedOnce(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := Execute([]string{"scan", "--definitely-unknown-flag"}, &out, &errBuf)
+	if code != ExitUsage {
+		t.Fatalf("expected exit %d, got %d", ExitUsage, code)
+	}
+	if got := strings.Count(errBuf.String(), "unknown flag"); got != 1 {
+		t.Fatalf("flag error must be printed once, got %d: %q", got, errBuf.String())
 	}
 }

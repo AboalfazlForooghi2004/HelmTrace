@@ -136,7 +136,7 @@ func (a *NetworkPolicyAnalyzer) Analyze(_ context.Context, input Input) ([]findi
 				EvidenceSource: evidenceSource(p.Resource), Resource: resourceRef(p.Resource, ""),
 				Description:    "No rendered NetworkPolicy selects this workload pod template in the same namespace, so the pod is not isolated by any declared policy. In Kubernetes, pods are fully allowed unless a policy selects them. This is a static hardening observation; it does not prove traffic exposure or CNI enforcement behavior.",
 				Evidence:       fmt.Sprintf("workload=%s namespace=%s podLabels=%s applicablePolicies=[] ingressIsolated=false egressIsolated=false semantics=no-selected-policy-means-no-isolation", manifestRef(p.Resource), p.Namespace, formatSelector(p.Labels)),
-				Recommendation: "Define NetworkPolicy resources that explicitly allow required ingress/egress for this workload, and verify runtime enforcement in-cluster.",
+				Recommendation: "Define NetworkPolicy resources that explicitly allow required ingress/egress for this workload. HelmTrace does not verify CNI dataplane enforcement or ingest network-flow/packet-drop telemetry, so actual enforcement must be confirmed with independent connectivity testing or external tooling.",
 				Confidence:     findings.ConfidenceHigh,
 			})
 			continue
@@ -156,7 +156,7 @@ func (a *NetworkPolicyAnalyzer) Analyze(_ context.Context, input Input) ([]findi
 					EvidenceSource: evidenceSource(p.Resource), Resource: resourceRef(p.Resource, ""),
 					Description:    fmt.Sprintf("Rendered NetworkPolicies select this workload, but none lists %s in spec.policyTypes, so the pod is not isolated for %s traffic. Kubernetes applies a policy to a direction only when that direction is listed in policyTypes (or defaulted into it). Static manifest analysis only.", dir, strings.ToLower(dir)),
 					Evidence:       fmt.Sprintf("workload=%s namespace=%s podLabels=%s applicablePolicies=%s ingressIsolated=%t egressIsolated=%t direction=%s policyTypesDeclared=%t semantics=direction-isolation-requires-policyTypes-entry", manifestRef(p.Resource), p.Namespace, formatSelector(p.Labels), strings.Join(names, ","), coverage[directionIngress].Isolated, coverage[directionEgress].Isolated, dir, c.Declared),
-					Recommendation: "Add " + dir + " to spec.policyTypes (plus rules, or no rules to deny all) on a policy selecting this workload if isolation is intended, and verify effective CNI enforcement in-cluster.",
+					Recommendation: "Add " + dir + " to spec.policyTypes (plus rules, or no rules to deny all) on a policy selecting this workload if isolation is intended. HelmTrace does not verify CNI dataplane enforcement; confirm the effective policy with independent connectivity testing or external tooling.",
 					Confidence:     findings.ConfidenceHigh,
 				})
 				continue
@@ -652,6 +652,11 @@ func policyUnresolvableNamespacePeers(np netpol, renderedNamespaces []manifest.R
 		for i, r := range np.Rules[dir] {
 			for j, peer := range r.Peers {
 				if !peer.HasNamespaceSelector || peer.SelectorErr != nil {
+					continue
+				}
+				// An empty namespaceSelector matches every namespace, so it is
+				// deterministically resolved without any Namespace objects.
+				if peer.NamespaceSelector != nil && peer.NamespaceSelector.Empty() {
 					continue
 				}
 				// Try to resolve against rendered namespaces.

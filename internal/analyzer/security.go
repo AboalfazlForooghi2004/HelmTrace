@@ -104,7 +104,7 @@ func analyzeContainerSecurity(r manifest.Resource, c containerSpec, podSpec map[
 		out = append(out, makeFinding("HT-SEC-001", "Container is privileged", findings.SeverityCritical, r, c.Name, "Container securityContext enables privileged mode.", fmt.Sprintf("container=%s securityContext.privileged=true", c.Name), "Disable privileged mode; grant only specific Linux capabilities if needed."))
 	}
 	if b, ok := boolValue(sc["allowPrivilegeEscalation"]); ok && b {
-		out = append(out, makeFinding("HT-SEC-004", "Privilege escalation is allowed", findings.SeverityHigh, r, c.Name, "Container securityContext allows privilege escalation.", fmt.Sprintf("container=%s securityContext.allowPrivilegeEscalation=true", c.Name), "Set allowPrivilegeEscalation=false unless explicitly required."))
+		out = append(out, makeFinding("HT-SEC-004", "Privilege escalation is explicitly allowed", findings.SeverityHigh, r, c.Name, "Container securityContext explicitly allows privilege escalation.", fmt.Sprintf("container=%s securityContext.allowPrivilegeEscalation=true", c.Name), "Set allowPrivilegeEscalation=false unless explicitly required."))
 	}
 
 	// Effective runAsNonRoot: container overrides pod.
@@ -154,10 +154,10 @@ func analyzeContainerSecurity(r manifest.Resource, c containerSpec, podSpec map[
 	}
 
 	missing := missingResourceLimits(c.Raw)
-	if containsString(missing, "limits") {
-		f := makeFinding("HT-SEC-011", "Container has no resource limits", findings.SeverityLow, r, c.Name,
-			"The container does not declare resource limits. This is a reliability and hardening observation; it does not prove the workload is currently unhealthy.",
-			fmt.Sprintf("container=%s missing resources=%s", c.Name, strings.Join(missing, ",")),
+	if len(missing) > 0 {
+		f := makeFinding("HT-SEC-011", "Container resource limits are not configured", findings.SeverityLow, r, c.Name,
+			"The container does not declare complete resource requests and limits. This is a reliability and hardening observation; it does not prove the workload is currently unhealthy.",
+			fmt.Sprintf("container=%s missing resources=%s; set CPU and memory requests and limits to bound scheduling and consumption", c.Name, strings.Join(missing, ",")),
 			"Set CPU and memory requests/limits appropriate for the workload to bound resource consumption.")
 		f.Category = findings.CategoryReliability
 		f.Confidence = findings.ConfidenceMedium
@@ -250,15 +250,44 @@ func effectiveBool(podSC, containerSC map[string]any, key string) (value bool, o
 func effectiveInt64(podSC, containerSC map[string]any, key string) (value int64, ok bool, source string) {
 	if containerSC != nil {
 		if raw, exists := containerSC[key]; exists {
-			return int64(intValue(raw)), true, "container.securityContext." + key
+			if v, valid := int64Value(raw); valid {
+				return v, true, "container.securityContext." + key
+			}
+			// A present but malformed value is not a valid setting. Do not
+			// convert it to 0, which would falsely claim root execution.
 		}
 	}
 	if podSC != nil {
 		if raw, exists := podSC[key]; exists {
-			return int64(intValue(raw)), true, "pod.securityContext." + key
+			if v, valid := int64Value(raw); valid {
+				return v, true, "pod.securityContext." + key
+			}
 		}
 	}
 	return 0, false, ""
+}
+
+func int64Value(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case int64:
+		return n, true
+	case float64:
+		if n != float64(int64(n)) {
+			return 0, false
+		}
+		return int64(n), true
+	case float32:
+		if n != float32(int64(n)) {
+			return 0, false
+		}
+		return int64(n), true
+	default:
+		return 0, false
+	}
 }
 
 func boolTrue(v any) bool {
@@ -268,7 +297,7 @@ func boolTrue(v any) bool {
 
 func isDangerousCapability(cap string) bool {
 	switch strings.ToUpper(strings.TrimSpace(cap)) {
-	case "SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "DAC_OVERRIDE", "SETUID", "SETGID", "BPF", "PERFMON":
+	case "ALL", "SYS_ADMIN", "NET_ADMIN", "NET_RAW", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "DAC_OVERRIDE", "SETUID", "SETGID", "BPF", "PERFMON":
 		return true
 	default:
 		return false

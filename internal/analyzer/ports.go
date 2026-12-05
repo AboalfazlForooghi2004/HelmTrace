@@ -173,7 +173,7 @@ func (a *PortConsistencyAnalyzer) Analyze(_ context.Context, input Input) ([]fin
 
 	checks := []findings.CheckResult{
 		{Name: a.Name(), Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: fmt.Sprintf("analyzed %d rendered Services for declared port consistency", len(services))},
-		{Name: "port-runtime-listening", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime listening not verified: no runtime collector evidence in static scan"},
+		{Name: "port-runtime-listening", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationRuntime, Required: false, Reason: "runtime listening not verified: no runtime socket evidence was supplied for this analysis"},
 	}
 	return findingsOut, checks, nil
 }

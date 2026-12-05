@@ -47,7 +47,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 
 			// Render chart
 			r := helm.NewRenderer()
-			renderRes, renderedInv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: chartPath, Namespace: namespace, ValuesFiles: valuesFiles, SetValues: setValues})
+			renderRes, renderedInv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: chartPath, Namespace: namespace, ReleaseName: release, ValuesFiles: valuesFiles, SetValues: setValues})
 			if err != nil {
 				return &exitError{code: ExitOperational, err: err}
 			}
@@ -62,7 +62,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 			}
 
 			// Static analyzers on rendered chart
-			staticInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: renderedInv, RenderedInventory: renderedInv}
+			staticInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, ReleaseName: release, Inventory: renderedInv, RenderedInventory: renderedInv}
 			fs, cs := runStaticAnalyzers(cmd.Context(), staticInput)
 			result.Findings = append(result.Findings, fs...)
 			result.Checks = append(result.Checks, cs...)
@@ -143,9 +143,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 					for _, a := range []analyzer.Analyzer{analyzer.NewDriftAnalyzer(), analyzer.NewLiveSelectorAnalyzer(), analyzer.NewLiveNetworkPolicyAnalyzer()} {
 						fs, cs, aerr := a.Analyze(cmd.Context(), liveInput)
 						for i := range cs {
-							if shouldPromoteAnalyzerCheck(cs[i]) {
-								cs[i].Required = true
-							}
+							applyAnalyzerCheckPolicy(&cs[i])
 							cs[i].Name = "release-live-" + cs[i].Name
 						}
 						if aerr != nil {
@@ -159,7 +157,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 			}
 
 			// Runtime listening-socket correlation against the rendered/release intent.
-			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, result.Target.Namespace)
+			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, runtimeEvidenceRequest{Namespace: result.Target.Namespace})
 			result.Checks = append(result.Checks, runtimeChecks...)
 			runtimeBaseline := renderedInv
 			if releaseInv != nil {
@@ -177,6 +175,8 @@ func newCompareCommand(opts Options) *cobra.Command {
 				result.Findings = append(result.Findings, rtFindings...)
 				result.Checks = append(result.Checks, rtChecks...)
 			}
+			result.Checks = dropSupersededStaticChecks(result.Checks)
+			result.Findings = analyzer.CorrelateLiveEvidence(result.Findings, liveAllResources, result.Target.Namespace)
 			result.Findings = normalizeFindings(result.Findings)
 			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
@@ -196,7 +196,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	cmd.Flags().StringArrayP("values", "f", nil, "Specify values files for chart rendering")
 	cmd.Flags().StringArray("set", nil, "Set values for chart rendering")
-	addRuntimeEvidenceFlag(cmd)
+	addRuntimeFlags(cmd)
 	return cmd
 }
 

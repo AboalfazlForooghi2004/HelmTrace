@@ -165,3 +165,49 @@ func TestSecurityAnalyzer_PodRunAsNonRootSuppressesMissing(t *testing.T) {
 		t.Fatalf("unexpected HT-SEC-012: %+v", fnds)
 	}
 }
+
+func TestSecurityAnalyzer_MalformedRunAsUserDoesNotClaimRoot(t *testing.T) {
+	r := deployWithSC("dep", "ns", map[string]any{"runAsUser": "1000", "runAsNonRoot": true})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-003") {
+		t.Fatalf("non-numeric runAsUser must not be converted to root: %+v", fnds)
+	}
+}
+
+func TestSecurityAnalyzer_MissingRunAsNonRootDoesNotClaimRuntimeRoot(t *testing.T) {
+	r := deployWithSC("dep", "ns", map[string]any{})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-003") {
+		t.Fatalf("missing runAsNonRoot must not be reported as confirmed root execution: %+v", fnds)
+	}
+	f := findRule(fnds, "HT-SEC-012")
+	if f == nil {
+		t.Fatalf("expected inferred HT-SEC-012, got %+v", fnds)
+	}
+	if f.VerificationStatus != findings.StatusInferred || f.Confidence != findings.ConfidenceMedium {
+		t.Fatalf("HT-SEC-012 must remain inferred/medium: %+v", f)
+	}
+}
+
+func TestSecurityAnalyzer_AddAllCapabilityIsDangerous(t *testing.T) {
+	r := deployWithSC("dep", "ns", map[string]any{"capabilities": map[string]any{"add": []any{"ALL"}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if !hasRule(fnds, "HT-SEC-009") {
+		t.Fatalf("expected HT-SEC-009 for capabilities.add=ALL, got %+v", fnds)
+	}
+}
+
+func TestSecurityAnalyzer_ResourceLimitFindingDescribesMissingFields(t *testing.T) {
+	r := deployWithPodSpec("dep", "ns", map[string]any{"containers": []any{map[string]any{
+		"name": "app", "image": "nginx",
+		"resources": map[string]any{"limits": map[string]any{"cpu": "100m"}},
+	}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	f := findRule(fnds, "HT-SEC-011")
+	if f == nil {
+		t.Fatalf("expected HT-SEC-011, got %+v", fnds)
+	}
+	if !strings.Contains(f.Title, "limits are not configured") || !strings.Contains(f.Evidence, "missing resources=requests") {
+		t.Fatalf("finding must describe the missing resource fields: %+v", f)
+	}
+}

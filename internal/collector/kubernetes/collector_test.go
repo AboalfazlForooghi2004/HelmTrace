@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/helmtrace/helmtrace/internal/collector/manifest"
 	"github.com/helmtrace/helmtrace/internal/findings"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -208,5 +209,68 @@ func TestCollectorEnrichesSecurityAndRBACFields(t *testing.T) {
 		if checks[name] != findings.CheckCompleted {
 			t.Fatalf("check %s status=%s", name, checks[name])
 		}
+	}
+}
+
+func TestCollectorPreservesServiceAccountAutomountAndProjectedTokenMetadata(t *testing.T) {
+	automount := false
+	expiration := int64(3600)
+	client := fake.NewSimpleClientset(
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "ns"}, AutomountServiceAccountToken: &automount},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "ns"}, Spec: corev1.PodSpec{
+			ServiceAccountName:           "app",
+			DeprecatedServiceAccount:     "legacy-app",
+			AutomountServiceAccountToken: &automount,
+			Containers: []corev1.Container{{
+				Name: "app", Image: "nginx",
+				VolumeMounts: []corev1.VolumeMount{{Name: "token", MountPath: "/var/run/token", ReadOnly: true}},
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "token",
+				VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+					ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "api", ExpirationSeconds: &expiration, Path: "token"},
+				}}}},
+			}},
+		}},
+	)
+	c := NewCollector(client)
+	res, err := c.Collect(context.Background(), Options{Namespace: "ns"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKind := map[string]manifest.Resource{}
+	for _, r := range res.Inventory.Resources {
+		byKind[r.Kind+"/"+r.Name] = r
+	}
+	sa := byKind["ServiceAccount/app"]
+	if v, ok := sa.Raw["automountServiceAccountToken"].(bool); !ok || v {
+		t.Fatalf("ServiceAccount automount=false not preserved: %+v", sa.Raw)
+	}
+	pod := byKind["Pod/p1"]
+	spec, _ := pod.Raw["spec"].(map[string]any)
+	if v, ok := spec["automountServiceAccountToken"].(bool); !ok || v {
+		t.Fatalf("Pod automount=false not preserved: %+v", spec)
+	}
+	if spec["serviceAccountName"] != "app" || spec["serviceAccount"] != "legacy-app" {
+		t.Fatalf("service account aliases not preserved: %+v", spec)
+	}
+	volumes, _ := spec["volumes"].([]any)
+	if len(volumes) != 1 {
+		t.Fatalf("volumes=%+v", volumes)
+	}
+	volume, _ := volumes[0].(map[string]any)
+	projected, _ := volume["projected"].(map[string]any)
+	if projected == nil {
+		t.Fatalf("projected token metadata missing: %+v", volume)
+	}
+	containers, _ := spec["containers"].([]any)
+	container, _ := containers[0].(map[string]any)
+	mounts, _ := container["volumeMounts"].([]any)
+	if len(mounts) != 1 {
+		t.Fatalf("volume mounts=%+v", mounts)
+	}
+	mount, _ := mounts[0].(map[string]any)
+	if mount["mountPath"] != "/var/run/token" || mount["readOnly"] != true {
+		t.Fatalf("volume mount metadata not preserved: %+v", mount)
 	}
 }

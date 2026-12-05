@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -14,11 +15,11 @@ import (
 
 // FileCollector reads runtime observations from an exported evidence document.
 //
-// HelmTrace itself does not install agents, deploy privileged DaemonSets, or
-// use pods/exec. Listening sockets can only be observed by a runtime source
-// that already has node-level or kernel-level visibility (Tetragon, Falco, or
-// an equivalent node collector). Such a source exports its observations into
-// the documented JSON/YAML schema, and this collector ingests them read-only.
+// This is the file-based runtime source: an existing node-level or kernel-level
+// source (Tetragon, Falco, or an equivalent node collector) exports its
+// observations into the documented JSON/YAML schema, and this collector ingests
+// them read-only. HelmTrace never creates helper Pods or namespaces, so this is
+// the only runtime source in every mode.
 //
 // The collector never invents observations: a missing or malformed file is
 // reported as unavailable with the exact requirement.
@@ -57,6 +58,37 @@ func (c *FileCollector) Collect(ctx context.Context, target Target) ([]Observati
 		out = append(out, o)
 	}
 	return out, nil
+}
+
+// CollectEvidence returns the full exported evidence document, filtered to the
+// target namespace when one is configured. The file collector implements
+// EvidenceCollector so exported evidence uses the same analysis pipeline.
+func (c *FileCollector) CollectEvidence(ctx context.Context, target Target) (*Evidence, error) {
+	ev, _, err := LoadEvidenceFile(c.Path)
+	if err != nil {
+		return nil, err
+	}
+	if target.Namespace == "" {
+		return ev, nil
+	}
+	filtered := &Evidence{Source: ev.Source, CollectionMethod: ev.CollectionMethod, Reference: ev.Reference}
+	for _, s := range ev.Samples {
+		cp := s
+		cp.Observations = nil
+		cp.Coverage = nil
+		for _, o := range s.Observations {
+			if o.Namespace == target.Namespace {
+				cp.Observations = append(cp.Observations, o)
+			}
+		}
+		for _, cov := range s.Coverage {
+			if cov.Namespace == target.Namespace {
+				cp.Coverage = append(cp.Coverage, cov)
+			}
+		}
+		filtered.Samples = append(filtered.Samples, cp)
+	}
+	return filtered, nil
 }
 
 // LoadEvidenceFile reads and validates an exported runtime evidence document.
@@ -110,11 +142,24 @@ func ParseEvidence(data []byte, reference string) (*Evidence, []string, error) {
 	}
 	ev.Reference = reference
 
+	seenSampleIDs := map[string]bool{}
 	for i := range ev.Samples {
 		s := &ev.Samples[i]
 		if strings.TrimSpace(s.ID) == "" {
 			s.ID = fmt.Sprintf("sample-%d", i+1)
 		}
+		// Listener change detection must treat each sample occurrence as
+		// distinct. A reused sample ID would silently collapse two samples into
+		// one map entry and could hide a change.
+		if seenSampleIDs[s.ID] {
+			unique := s.ID
+			for n := 2; seenSampleIDs[unique]; n++ {
+				unique = fmt.Sprintf("%s#%d", s.ID, n)
+			}
+			warnings = append(warnings, fmt.Sprintf("runtime sample id %q is duplicated; using %q to keep sample occurrences distinct", s.ID, unique))
+			s.ID = unique
+		}
+		seenSampleIDs[s.ID] = true
 		if s.Method == "" {
 			s.Method = ev.CollectionMethod
 		}
@@ -143,6 +188,7 @@ func ParseEvidence(data []byte, reference string) (*Evidence, []string, error) {
 			}
 			o.SocketKind = kind
 			o.State = normalizeState(o.State, kind)
+			o.LocalAddress = normalizeLocalAddress(o.LocalAddress)
 			o.SampleID = s.ID
 			if o.ObservedAt.IsZero() {
 				o.ObservedAt = s.ObservedAt
@@ -191,6 +237,21 @@ func ParseEvidence(data []byte, reference string) (*Evidence, []string, error) {
 			return normalized[a].Protocol < normalized[b].Protocol
 		})
 		s.Observations = normalized
+		for k := range s.Coverage {
+			cov := &s.Coverage[k]
+			if cov.SampleID == "" {
+				cov.SampleID = s.ID
+			}
+			if cov.ObservedAt.IsZero() {
+				cov.ObservedAt = s.ObservedAt
+			}
+			if cov.Method == "" {
+				cov.Method = s.Method
+			}
+			if cov.Scope == "" {
+				cov.Scope = CoverageScopeContainer
+			}
+		}
 	}
 	return &ev, warnings, nil
 }
@@ -205,6 +266,42 @@ func (e *Evidence) Observations() []Observation {
 		out = append(out, s.Observations...)
 	}
 	return out
+}
+
+// Coverage flattens all per-container coverage records in sample order.
+func (e *Evidence) Coverage() []Coverage {
+	if e == nil {
+		return nil
+	}
+	var out []Coverage
+	for _, s := range e.Samples {
+		out = append(out, s.Coverage...)
+	}
+	return out
+}
+
+// InspectedContainers returns the number of coverage records that were
+// successfully inspected.
+func (e *Evidence) InspectedContainers() int {
+	n := 0
+	for _, c := range e.Coverage() {
+		if c.Inspected {
+			n++
+		}
+	}
+	return n
+}
+
+// UninspectedContainers returns the number of coverage records that could not
+// be inspected.
+func (e *Evidence) UninspectedContainers() int {
+	n := 0
+	for _, c := range e.Coverage() {
+		if !c.Inspected {
+			n++
+		}
+	}
+	return n
 }
 
 // ListenerCount returns the number of listener observations across all samples.
@@ -245,6 +342,32 @@ func (e *Evidence) LatestObservedAt() time.Time {
 	return latest
 }
 
+// normalizeLocalAddress canonicalizes valid IP addresses so duplicate listener
+// observations are not created for the same endpoint. In particular, an
+// IPv4-mapped IPv6 address (::ffff:127.0.0.1) is reported as IPv4 (127.0.0.1).
+// Non-IP values such as "*" or hostnames are preserved.
+func normalizeLocalAddress(address string) string {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return ""
+	}
+	candidate := strings.Trim(address, "[]")
+	if zone := strings.Index(candidate, "%"); zone >= 0 {
+		candidate = candidate[:zone]
+	}
+	ip := net.ParseIP(candidate)
+	if ip == nil {
+		return address
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.String()
+}
+
+// classifySocket returns the effective socket kind. An explicit listener or
+// client kind wins; otherwise a recognized connection state is required. An
+// observation without either is ambiguous and skipped.
 func classifySocket(kind SocketKind, state string) (SocketKind, bool) {
 	switch strings.ToLower(strings.TrimSpace(string(kind))) {
 	case string(SocketListener), "listen", "listening":

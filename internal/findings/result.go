@@ -29,8 +29,16 @@ func (r AnalysisResult) Summarize() Summary {
 	return s
 }
 
-// CheckCounts returns completed, skipped, failed, notApplicable counts.
-func (r AnalysisResult) CheckCounts() (completed, skipped, failed int) {
+// CheckCounts returns completed, skipped, failed, and notApplicable counts.
+//
+// Every check record contributes to exactly one bucket, so the accounting
+// invariant is:
+//
+//	len(r.Checks) == completed + skipped + failed + notApplicable
+//
+// for every record whose status is one of the four defined check statuses.
+// ChecksReconcile reports whether that holds for all records.
+func (r AnalysisResult) CheckCounts() (completed, skipped, failed, notApplicable int) {
 	for _, c := range r.Checks {
 		switch c.Status {
 		case CheckCompleted:
@@ -40,8 +48,17 @@ func (r AnalysisResult) CheckCounts() (completed, skipped, failed int) {
 		case CheckFailed:
 			failed++
 		case CheckNotApplicable:
-			// not counted as skipped/failed; callers can derive from total.
+			notApplicable++
 		}
 	}
 	return
+}
+
+// ChecksReconcile reports whether every check record has exactly one defined
+// outcome. A record with an empty or unknown status is not counted above and
+// makes this return false, so reporting can surface the anomaly instead of
+// silently losing the record.
+func (r AnalysisResult) ChecksReconcile() bool {
+	completed, skipped, failed, notApplicable := r.CheckCounts()
+	return completed+skipped+failed+notApplicable == len(r.Checks)
 }

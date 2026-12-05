@@ -644,14 +644,12 @@ func (m *Manager) prepareDatabase(ctx context.Context, binary string, p *Prepara
 			return nil
 		}
 		if err := m.downloadDatabase(ctx, binary); err != nil {
-			// The previous database remains in Trivy's cache. Keep using it when
-			// it is still usable, and report the exact update failure.
-			p.UsedOutdatedDatabase = true
-			p.Warnings = append(p.Warnings,
-				fmt.Sprintf("%s; continuing with the existing database last updated %s", err.Error(), lastUpdated))
-			p.Checks = append(p.Checks, completedCheck("trivy-database",
-				fmt.Sprintf("vulnerability database update failed (%s); using previous database last updated %s", err.Error(), lastUpdated)))
-			return nil
+			// The user explicitly asked to update the outdated database. A
+			// failed update must not silently continue with stale data and
+			// present the scan as complete.
+			reason := fmt.Sprintf("vulnerability database update failed: %s; the existing database last updated %s was not used", err.Error(), lastUpdated)
+			p.Checks = append(p.Checks, failedCheck("trivy-database", reason))
+			return errors.New(reason)
 		}
 		if err := m.verifyDatabaseAfterUpdate(ctx, binary, p); err != nil {
 			reason := err.Error()

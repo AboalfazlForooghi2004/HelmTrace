@@ -58,7 +58,7 @@ func (a *LiveNetworkPolicyAnalyzer) Analyze(_ context.Context, input Input) ([]f
 	analysisPods := allPods
 	scopedPolicies := policies
 	if release := strings.TrimSpace(input.ReleaseName); release != "" {
-		analysisPods = filterPodsForRelease(allPods, release)
+		analysisPods = filterPodsForRelease(allPods, release, allLive)
 		scopedPolicies = filterPoliciesForRelease(policies, release)
 	}
 
@@ -158,7 +158,7 @@ func (a *LiveNetworkPolicyAnalyzer) Analyze(_ context.Context, input Input) ([]f
 				Resource:       resourceRef(p.Resource, ""),
 				Description:    "No live NetworkPolicy in this namespace selects this Pod, so no policy is declared for it. In Kubernetes, Pods are fully allowed unless a policy selects them. This states declared policy coverage; CNI enforcement is not verified.",
 				Evidence:       fmt.Sprintf("pod=%s namespace=%s workload=%s podLabels=%s applicablePolicies=[] ingressIsolated=false egressIsolated=false semantics=no-selected-policy-means-no-declared-isolation collection=kubernetes-api", manifestRef(p.Resource), p.Namespace, owner, formatSelector(p.Labels)),
-				Recommendation: "Define NetworkPolicy resources that explicitly allow required ingress/egress for this workload, then verify enforcement with runtime network-flow evidence.",
+				Recommendation: "Define NetworkPolicy resources that explicitly allow required ingress/egress for this workload. HelmTrace does not verify CNI dataplane enforcement or ingest network-flow/packet-drop telemetry, so actual enforcement must be confirmed with independent connectivity testing or external tooling.",
 				Confidence:     findings.ConfidenceHigh,
 			})
 			continue
@@ -179,7 +179,7 @@ func (a *LiveNetworkPolicyAnalyzer) Analyze(_ context.Context, input Input) ([]f
 					Resource:       resourceRef(p.Resource, ""),
 					Description:    fmt.Sprintf("Live NetworkPolicies select this Pod, but none lists %s in spec.policyTypes, so no isolation is declared for %s traffic. This is declared policy state from the Kubernetes API; CNI enforcement is not verified.", dir, strings.ToLower(dir)),
 					Evidence:       fmt.Sprintf("pod=%s namespace=%s workload=%s podLabels=%s applicablePolicies=%s ingressIsolated=%t egressIsolated=%t direction=%s policyTypesDeclared=%t collection=kubernetes-api", manifestRef(p.Resource), p.Namespace, owner, formatSelector(p.Labels), strings.Join(names, ", "), coverage[directionIngress].Isolated, coverage[directionEgress].Isolated, dir, c.Declared),
-					Recommendation: "Add " + dir + " to spec.policyTypes (plus rules, or no rules to deny all) on a live policy selecting this Pod if isolation is intended.",
+					Recommendation: "Add " + dir + " to spec.policyTypes (plus rules, or no rules to deny all) on a live policy selecting this Pod if isolation is intended. HelmTrace does not verify CNI dataplane enforcement; confirm the effective policy with independent connectivity testing or external tooling.",
 					Confidence:     findings.ConfidenceHigh,
 				})
 				continue
@@ -208,7 +208,7 @@ func (a *LiveNetworkPolicyAnalyzer) Analyze(_ context.Context, input Input) ([]f
 	}
 	checks := []findings.CheckResult{
 		{Name: a.Name(), Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI, Reason: fmt.Sprintf("evaluated %d live NetworkPolicies against %d live Pods (%d in analysis scope); %s; declared policy coverage only", len(scopedPolicies), len(allPods), len(analysisPods), namespaceNote)},
-		{Name: "live-networkpolicy-enforcement", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Reason: "CNI enforcement of NetworkPolicy is not verified: the Kubernetes API shows declared policies only. Network-flow or packet-drop evidence from a runtime source (Tetragon or Falco) is required to confirm enforcement."},
+		{Name: "live-networkpolicy-enforcement", Status: findings.CheckSkipped, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: "NetworkPolicy enforcement on the CNI dataplane was not verified: declared NetworkPolicies, Pod selection, and declared ingress/egress isolation were evaluated from the Kubernetes API, but the packet path is not observable through the API. HelmTrace does not implement network-flow or packet-drop evidence ingestion, so this is an analysis-mode limitation, not a failed check."},
 	}
 	return out, checks, nil
 }
@@ -244,10 +244,19 @@ func collectLiveNamespaces(resources []manifest.Resource) []manifest.Resource {
 	return out
 }
 
-func filterPodsForRelease(pods []podTarget, releaseName string) []podTarget {
+func filterPodsForRelease(pods []podTarget, releaseName string, resources []manifest.Resource) []podTarget {
+	index := buildLiveOwnerIndex(resources)
 	var out []podTarget
 	for _, p := range pods {
-		own := kubernetesReleaseOwnership(p.Resource, releaseName)
+		pod := livePod{
+			Namespace:   p.Namespace,
+			Name:        p.Resource.Name,
+			Labels:      p.Resource.Labels,
+			Annotations: p.Resource.Annotations,
+			UID:         resourceUID(p.Resource),
+			OwnerRefs:   resourceOwnerRefs(p.Resource),
+		}
+		own := resolvePodOwnership(pod, releaseName, index)
 		if own.Confidence == manifest.OwnershipStrong {
 			out = append(out, p)
 		}

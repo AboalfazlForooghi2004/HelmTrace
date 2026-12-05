@@ -43,7 +43,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 			var renderedInv *manifest.Inventory
 			if chartProvided {
 				r := helm.NewRenderer()
-				renderRes, inv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: args[0], Namespace: namespace, ValuesFiles: valuesFiles, SetValues: setValues})
+				renderRes, inv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: args[0], Namespace: namespace, ReleaseName: release, ValuesFiles: valuesFiles, SetValues: setValues})
 				if err != nil {
 					return &exitError{code: ExitOperational, err: err}
 				}
@@ -58,7 +58,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 					fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
 				}
 				// Run static analyzers on rendered inventory
-				aInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, Inventory: inv, RenderedInventory: inv}
+				aInput := analyzer.Input{ChartPath: renderRes.ChartPath, Namespace: renderRes.Namespace, ReleaseName: release, Inventory: inv, RenderedInventory: inv}
 				fs, cs := runStaticAnalyzers(cmd.Context(), aInput)
 				result.Findings = append(result.Findings, fs...)
 				result.Checks = append(result.Checks, cs...)
@@ -150,9 +150,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 					for _, a := range liveAnalyzers {
 						fs, cs, aerr := a.Analyze(cmd.Context(), aInput)
 						for i := range cs {
-							if shouldPromoteAnalyzerCheck(cs[i]) {
-								cs[i].Required = true
-							}
+							applyAnalyzerCheckPolicy(&cs[i])
 						}
 						if aerr != nil {
 							result.Checks = append(result.Checks, findings.CheckResult{Name: a.Name(), Status: findings.CheckFailed, VerificationMethod: findings.VerificationKubernetesAPI, Required: true, Reason: "analyzer error", Error: aerr.Error()})
@@ -167,7 +165,7 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 			// Runtime listening-socket correlation. Kubernetes API data alone is not
 			// treated as socket evidence; runtime checks stay skipped with the exact
 			// requirement when no exported evidence is available.
-			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, result.Target.Namespace)
+			runtimeEvidence, runtimeReason, runtimeChecks := collectRuntimeEvidence(cmd, runtimeEvidenceRequest{Namespace: result.Target.Namespace})
 			result.Checks = append(result.Checks, runtimeChecks...)
 			runtimeInput := analyzer.Input{
 				Namespace: namespace, ReleaseName: release,
@@ -181,6 +179,8 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 				result.Findings = append(result.Findings, rtFindings...)
 				result.Checks = append(result.Checks, rtChecks...)
 			}
+			result.Checks = dropSupersededStaticChecks(result.Checks)
+			result.Findings = analyzer.CorrelateLiveEvidence(result.Findings, liveAllResources, result.Target.Namespace)
 			result.Findings = normalizeFindings(result.Findings)
 			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
@@ -200,6 +200,6 @@ func newAnalyzeCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	cmd.Flags().StringArrayP("values", "f", nil, "Specify values files for chart rendering")
 	cmd.Flags().StringArray("set", nil, "Set values for chart rendering")
-	addRuntimeEvidenceFlag(cmd)
+	addRuntimeFlags(cmd)
 	return cmd
 }

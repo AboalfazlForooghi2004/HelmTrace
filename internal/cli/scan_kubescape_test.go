@@ -22,7 +22,7 @@ func TestExecuteScanNativeControlsRunByDefault(t *testing.T) {
 			t.Fatalf("expected output to contain %q, got %q", want, output)
 		}
 	}
-	for _, forbidden := range []string{"--enable-kubescape", "Kubescape disabled", "opt-in"} {
+	for _, forbidden := range []string{"--enable-kubescape", "Kubescape disabled"} {
 		if strings.Contains(output, forbidden) {
 			t.Fatalf("native controls must not appear optional (%q): %q", forbidden, output)
 		}

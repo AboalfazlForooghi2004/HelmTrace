@@ -36,8 +36,40 @@ func TestSummarizeAndCheckCounts(t *testing.T) {
 	if s.High != 2 || s.Low != 1 {
 		t.Fatalf("unexpected summary: %+v", s)
 	}
-	c, sk, f := r.CheckCounts()
-	if c != 2 || sk != 1 || f != 1 {
-		t.Fatalf("unexpected counts: %d %d %d", c, sk, f)
+	c, sk, f, na := r.CheckCounts()
+	if c != 2 || sk != 1 || f != 1 || na != 0 {
+		t.Fatalf("unexpected counts: %d %d %d %d", c, sk, f, na)
+	}
+	if !r.ChecksReconcile() {
+		t.Fatal("counts must reconcile with the recorded checks")
+	}
+}
+
+// Every check has exactly one outcome and not_applicable must be counted, so the
+// totals reported by every output format reconcile with the result records.
+func TestCheckCountsAccountsForNotApplicable(t *testing.T) {
+	r := AnalysisResult{Checks: []CheckResult{
+		{Status: CheckCompleted},
+		{Status: CheckSkipped},
+		{Status: CheckFailed},
+		{Status: CheckNotApplicable},
+		{Status: CheckNotApplicable},
+	}}
+	c, sk, f, na := r.CheckCounts()
+	if c != 1 || sk != 1 || f != 1 || na != 2 {
+		t.Fatalf("unexpected counts: completed=%d skipped=%d failed=%d notApplicable=%d", c, sk, f, na)
+	}
+	if total := c + sk + f + na; total != len(r.Checks) {
+		t.Fatalf("total=%d checks=%d", total, len(r.Checks))
+	}
+	if !r.ChecksReconcile() {
+		t.Fatal("expected counts to reconcile")
+	}
+}
+
+func TestChecksReconcileDetectsUnknownStatus(t *testing.T) {
+	r := AnalysisResult{Checks: []CheckResult{{Status: CheckCompleted}, {Status: CheckStatus("weird")}}}
+	if r.ChecksReconcile() {
+		t.Fatal("an unknown status must not reconcile")
 	}
 }

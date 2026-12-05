@@ -64,6 +64,64 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 	containerObserved := map[string]bool{} // ns/pod/container
 	podObserved := map[string]bool{}
 
+	// Coverage records are authoritative when present: a container that was
+	// fully inspected with zero listeners is different from one that was never
+	// inspected. Exported file evidence has no coverage records, so the
+	// observation-based fallback keeps that path working unchanged.
+	hasCoverage := false
+	containerSampleCovered := map[string]map[string]map[string]bool{}
+	podCoverageSamples := map[string]map[string]bool{}
+	podSampleInspected := map[string]map[string]bool{}
+
+	// Pod identity per sample is used by HT-PORT-006: presence and absence may
+	// only be compared across samples of the same identifiable runtime target.
+	podSampleUID := map[string]map[string]string{}
+	podSampleObserved := map[string]map[string]bool{}
+
+	recordSampleUID := func(podKey, sampleID, uid string) {
+		if sampleID == "" || uid == "" {
+			return
+		}
+		if podSampleUID[podKey] == nil {
+			podSampleUID[podKey] = map[string]string{}
+		}
+		podSampleUID[podKey][sampleID] = uid
+	}
+
+	for _, coverage := range ev.Coverage() {
+		if coverage.Scope == runtime.CoverageScopeNode {
+			continue
+		}
+		hasCoverage = true
+		podKey := coverage.Namespace + "/" + coverage.PodName
+		if coverage.SampleID != "" {
+			if podCoverageSamples[podKey] == nil {
+				podCoverageSamples[podKey] = map[string]bool{}
+			}
+			podCoverageSamples[podKey][coverage.SampleID] = true
+		}
+		recordSampleUID(podKey, coverage.SampleID, coverage.PodUID)
+		if coverage.EffectiveStatus() != runtime.CoverageInspected {
+			continue
+		}
+		if coverage.SampleID != "" {
+			if podSampleInspected[podKey] == nil {
+				podSampleInspected[podKey] = map[string]bool{}
+			}
+			podSampleInspected[podKey][coverage.SampleID] = true
+		}
+		if coverage.Container == "" || coverage.SampleID == "" {
+			continue
+		}
+		if containerSampleCovered[podKey] == nil {
+			containerSampleCovered[podKey] = map[string]map[string]bool{}
+		}
+		if containerSampleCovered[podKey][coverage.SampleID] == nil {
+			containerSampleCovered[podKey][coverage.SampleID] = map[string]bool{}
+		}
+		containerSampleCovered[podKey][coverage.SampleID][coverage.Container] = true
+	}
+
 	var out []findings.Finding
 	listenerCount, clientCount, unmatched := 0, 0, 0
 	// listener key: ns/pod/container/protocol/port -> sample id -> observation
@@ -78,6 +136,13 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 		if o.Container != "" {
 			containerObserved[podKey+"/"+o.Container] = true
 		}
+		if podSampleObserved[podKey] == nil {
+			podSampleObserved[podKey] = map[string]bool{}
+		}
+		if o.SampleID != "" {
+			podSampleObserved[podKey][o.SampleID] = true
+		}
+		recordSampleUID(podKey, o.SampleID, o.PodUID)
 		if !o.IsListener() {
 			clientCount++
 			continue
@@ -117,12 +182,17 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 		sampleIDs := sortedSampleIDs(bySample)
 		svcRefs := serviceTargetsForPort(pod, latest.Container, latest.Protocol, latest.Port, input)
 		classification := classifyListenerPort(latest.Port)
+		networkScope := string(latest.NetworkScope)
+		if networkScope == "" {
+			networkScope = "pod"
+		}
 		evidence := fmt.Sprintf(
-			"pod=%s/%s podUID=%s container=%s namespace=%s workload=%s observedListener=%s:%d/%s process=%s pid=%d socketInode=%s state=%s sample=%s samples=[%s] observedAt=%s collectionMethod=%s collector=%s declaredContainerPorts=[%s] serviceTargets=[%s] classification=%s listenerKind=server-socket; this is a live socket observation, not proof of external reachability",
+			"pod=%s/%s podUID=%s container=%s namespace=%s workload=%s observedListener=%s:%d/%s process=%s pid=%d socketInode=%s state=%s sample=%s samples=[%s] observedAt=%s collectionMethod=%s collector=%s declaredContainerPorts=[%s] serviceTargets=[%s] classification=%s listenerKind=server-socket node=%s networkNamespace=%s networkScope=%s; this is a live socket observation, not proof of external reachability",
 			latest.Namespace, latest.PodName, valueOr(latest.PodUID, "unknown"), valueOr(latest.Container, "unknown"), latest.Namespace,
 			pod.Owner, valueOr(latest.LocalAddress, "*"), latest.Port, latest.Protocol, valueOr(latest.Process, "unknown"), latest.PID,
-			valueOr(latest.SocketInode, "unknown"), valueOr(latest.State, "LISTEN"), latest.SampleID, strings.Join(sampleIDs, ", "), formatObservationTime(latest), latest.CollectionMethod, latest.Collector,
+			valueOr(latest.SocketInode, "unknown"), valueOr(latest.State, "unknown"), latest.SampleID, strings.Join(sampleIDs, ", "), formatObservationTime(latest), latest.CollectionMethod, latest.Collector,
 			listenerDeclaredDesc[key], strings.Join(svcRefs, ", "), classification,
+			valueOr(latest.NodeName, "unknown"), valueOr(latest.NetworkNamespace, "unknown"), networkScope,
 		)
 		out = append(out, findings.Finding{
 			RuleID: ruleUndeclaredListener, Title: "Runtime listener is not declared in the container spec",
@@ -180,7 +250,11 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 					continue
 				}
 				seen[key] = true
-				if !podObserved[podKey] || !containerObserved[podKey+"/"+c.Name] {
+				covered := podObserved[podKey] && containerObserved[podKey+"/"+c.Name]
+				if hasCoverage {
+					covered = containerCoverageComplete(pod, c.Name, podCoverageSamples, containerSampleCovered, podSampleObserved, podSampleUID)
+				}
+				if !covered {
 					declaredUncovered++
 					continue
 				}
@@ -220,8 +294,10 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 		}
 	}
 
-	// Listener changes across samples.
-	dynamicFindings := 0
+	// Listener changes across samples. Listener churn is only claimed when at
+	// least two valid samples observed the same identifiable Pod (same UID)
+	// and the Pod had runtime coverage in those samples.
+	dynamicFindings, dynamicsInsufficient, dynamicsIdentityChanged, dynamicsIdentityMissing := 0, 0, 0, 0
 	if sampleCount >= 2 {
 		keys := make([]string, 0, len(listenerSamples))
 		for k := range listenerSamples {
@@ -230,7 +306,35 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 		sort.Strings(keys)
 		for _, k := range keys {
 			bySample := listenerSamples[k]
-			if len(bySample) == sampleCount {
+			pod := listenerPod[k]
+			podKey := pod.Namespace + "/" + pod.Name
+			container := latestListenerObservation(bySample).Container
+			validSamples := map[string]bool{}
+			for sampleID := range podSampleObserved[podKey] {
+				validSamples[sampleID] = true
+			}
+			for sampleID := range podSampleInspected[podKey] {
+				if container != "" && !containerSampleCovered[podKey][sampleID][container] {
+					continue
+				}
+				validSamples[sampleID] = true
+			}
+			if len(validSamples) < 2 {
+				dynamicsInsufficient++
+				continue
+			}
+			if len(podCoverageSamples[podKey]) > 0 {
+				stable, missing := stablePodUID(podSampleUID[podKey], validSamples)
+				if missing {
+					dynamicsIdentityMissing++
+					continue
+				}
+				if !stable {
+					dynamicsIdentityChanged++
+					continue
+				}
+			} else if len(distinctPodUIDs(podSampleUID[podKey], validSamples)) > 1 {
+				dynamicsIdentityChanged++
 				continue
 			}
 			present := make([]string, 0, len(bySample))
@@ -238,18 +342,24 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 			for _, s := range ev.Samples {
 				sampleIDs = append(sampleIDs, s.ID)
 			}
-			absent := make([]string, 0, sampleCount)
+			absent := make([]string, 0, len(validSamples))
 			var latest runtime.Observation
 			for _, s := range ev.Samples {
+				if !validSamples[s.ID] {
+					continue
+				}
 				o, ok := bySample[s.ID]
 				if !ok {
 					absent = append(absent, s.ID)
 					continue
 				}
 				present = append(present, s.ID)
-				if o.ObservedAt.After(latest.ObservedAt) {
+				if latest.SampleID == "" || o.ObservedAt.After(latest.ObservedAt) {
 					latest = o
 				}
+			}
+			if len(absent) == 0 || latest.SampleID == "" {
+				continue
 			}
 			sort.Strings(present)
 			sort.Strings(absent)
@@ -282,13 +392,18 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 	}
 	missingReason := fmt.Sprintf("evaluated %d declared TCP container ports across %d live Pods with container-level runtime coverage; %d findings", declaredEvaluated, len(pods), missingFindings)
 	if declaredUncovered > 0 {
-		missingReason += fmt.Sprintf("; %d declared TCP ports not evaluated because their Pod/container produced no runtime observations (listener absence is not claimed)", declaredUncovered)
+		missingReason += fmt.Sprintf("; %d declared TCP ports not evaluated because complete per-sample Pod/container coverage was unavailable (listener absence is not claimed)", declaredUncovered)
 	}
 	if declaredNonTCP > 0 {
 		missingReason += fmt.Sprintf("; %d declared UDP/SCTP ports skipped because connectionless listeners are not reliably observable as listening sockets", declaredNonTCP)
 	}
 	if declaredHostNetwork > 0 {
 		missingReason += fmt.Sprintf("; %d declared TCP ports on host-network Pods skipped because socket ownership cannot be attributed to the Pod", declaredHostNetwork)
+	}
+	if hasCoverage {
+		if gaps := evidenceCoverageGaps(ev); gaps > 0 {
+			missingReason += fmt.Sprintf("; %d runtime coverage target(s) were partial, failed, or skipped, so listener absence is not claimed for them", gaps)
+		}
 	}
 	if declaredEvaluated == 0 && declaredUncovered == 0 && declaredNonTCP == 0 && declaredHostNetwork == 0 {
 		missingReason = "no declared TCP container ports to compare (no live Pod declares a container port)"
@@ -301,6 +416,15 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 		dynamicsStatus = findings.CheckSkipped
 		dynamicsReason = fmt.Sprintf("listener change detection requires at least 2 runtime samples; %d sample(s) provided", sampleCount)
 	}
+	if dynamicsInsufficient > 0 {
+		dynamicsReason += fmt.Sprintf("; %d listener(s) not evaluated for churn because fewer than 2 valid samples observed the same Pod", dynamicsInsufficient)
+	}
+	if dynamicsIdentityChanged > 0 {
+		dynamicsReason += fmt.Sprintf("; %d listener(s) not evaluated because the Pod UID changed between samples (restart or reschedule)", dynamicsIdentityChanged)
+	}
+	if dynamicsIdentityMissing > 0 {
+		dynamicsReason += fmt.Sprintf("; %d listener(s) not evaluated because the Pod UID was unavailable in at least one sample", dynamicsIdentityMissing)
+	}
 	checks = append(checks, findings.CheckResult{Name: "runtime-port-dynamics", Status: dynamicsStatus, VerificationMethod: findings.VerificationRuntime, Reason: dynamicsReason})
 	return out, checks, nil
 }
@@ -308,6 +432,7 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 type livePodTarget struct {
 	Namespace   string
 	Name        string
+	UID         string
 	Owner       string
 	HostNetwork bool
 	Labels      map[string]string
@@ -343,6 +468,7 @@ func collectLivePodTargets(input Input) []livePodTarget {
 			}
 		}
 		if meta, ok := r.Raw["metadata"].(map[string]any); ok {
+			t.UID = strings.TrimSpace(stringValue(meta["uid"]))
 			if owners, ok := meta["ownerReferences"].([]any); ok && len(owners) > 0 {
 				if om, ok := owners[0].(map[string]any); ok {
 					t.Owner = fmt.Sprintf("%s/%s", valueOr(stringValue(om["kind"]), "Owner"), valueOr(stringValue(om["name"]), "unknown"))
@@ -494,12 +620,57 @@ func serviceTargetsForPort(pod livePodTarget, container, protocol string, port i
 	return out
 }
 
+func containerCoverageComplete(pod livePodTarget, container string, podCoverageSamples map[string]map[string]bool, containerSampleCovered map[string]map[string]map[string]bool, podSampleObserved map[string]map[string]bool, podSampleUID map[string]map[string]string) bool {
+	podKey := pod.Namespace + "/" + pod.Name
+	knownSamples := map[string]bool{}
+	for sampleID := range podCoverageSamples[podKey] {
+		knownSamples[sampleID] = true
+	}
+	for sampleID := range podSampleObserved[podKey] {
+		knownSamples[sampleID] = true
+	}
+
+	uids := map[string]bool{}
+	for sampleID := range knownSamples {
+		if uid := podSampleUID[podKey][sampleID]; uid != "" {
+			uids[uid] = true
+		}
+	}
+	if len(uids) > 1 {
+		return false
+	}
+	if pod.UID != "" {
+		for uid := range uids {
+			if uid != pod.UID {
+				return false
+			}
+		}
+	}
+
+	relevant := 0
+	for sampleID := range knownSamples {
+		if pod.UID != "" {
+			if uid := podSampleUID[podKey][sampleID]; uid != "" && uid != pod.UID {
+				continue
+			}
+		}
+		relevant++
+		if !containerSampleCovered[podKey][sampleID][container] {
+			return false
+		}
+	}
+	return relevant > 0
+}
+
 func listenerObservedForContainer(ev *runtime.Evidence, pod livePodTarget, container, protocol string, port int) bool {
 	for _, o := range ev.Observations() {
 		if !o.IsListener() || o.Namespace != pod.Namespace || o.PodName != pod.Name {
 			continue
 		}
-		if o.Container != container {
+		if pod.UID != "" && o.PodUID != "" && o.PodUID != pod.UID {
+			continue
+		}
+		if o.Container != container && o.Container != "" {
 			continue
 		}
 		if o.Port == port && strings.EqualFold(o.Protocol, protocol) {
@@ -513,6 +684,9 @@ func observedListenerSummaryForContainer(ev *runtime.Evidence, pod livePodTarget
 	var parts []string
 	for _, o := range ev.Observations() {
 		if !o.IsListener() || o.Namespace != pod.Namespace || o.PodName != pod.Name || o.Container != container {
+			continue
+		}
+		if pod.UID != "" && o.PodUID != "" && o.PodUID != pod.UID {
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("%s:%d/%s", valueOr(o.LocalAddress, "*"), o.Port, o.Protocol))
@@ -539,6 +713,59 @@ func latestListenerObservation(bySample map[string]runtime.Observation) runtime.
 		}
 	}
 	return latest
+}
+
+func stablePodUID(bySample map[string]string, valid map[string]bool) (bool, bool) {
+	var uid string
+	for sampleID := range valid {
+		current := bySample[sampleID]
+		if current == "" {
+			return false, true
+		}
+		if uid == "" {
+			uid = current
+			continue
+		}
+		if uid != current {
+			return false, false
+		}
+	}
+	return uid != "", false
+}
+
+// distinctPodUIDs returns the Pod UIDs observed in the given samples.
+func distinctPodUIDs(bySample map[string]string, valid map[string]bool) []string {
+	set := map[string]bool{}
+	for sampleID := range valid {
+		if uid := bySample[sampleID]; uid != "" {
+			set[uid] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for uid := range set {
+		out = append(out, uid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// evidenceCoverageGaps counts distinct runtime targets that were not fully
+// inspected. Missing data must never be read as proof of absence.
+func evidenceCoverageGaps(ev *runtime.Evidence) int {
+	seen := map[string]bool{}
+	gaps := 0
+	for _, coverage := range ev.Coverage() {
+		if coverage.EffectiveStatus() == runtime.CoverageInspected {
+			continue
+		}
+		key := coverage.Scope.String() + "|" + coverage.NodeName + "|" + coverage.Namespace + "/" + coverage.PodName + "/" + coverage.Container
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		gaps++
+	}
+	return gaps
 }
 
 func formatEvidenceTimes(ev *runtime.Evidence) string {
@@ -600,7 +827,7 @@ func runtimeEvidenceUnavailableReason(input Input) string {
 	} else if agents := detectedRuntimeAgents(input); len(agents) > 0 {
 		base += "; runtime agent present in the live inventory: " + strings.Join(agents, ", ") + ", but its socket evidence must be exported to a file"
 	}
-	base += "; provide --runtime-evidence <file> (HelmTrace does not install agents, deploy privileged DaemonSets, or use pods/exec)"
+	base += "; provide --runtime-evidence <file> or enable --runtime-native (opt-in native collection via pods/exec; requires pods/exec permission)"
 	return base
 }
 

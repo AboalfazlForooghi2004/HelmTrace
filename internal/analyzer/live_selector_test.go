@@ -223,6 +223,43 @@ func TestLiveSelectorAnalyzerRenderedSelectorDifferentFromLive(t *testing.T) {
 	}
 }
 
+func TestLiveSelectorAnalyzerMissingEndpointSliceForMatchedPods(t *testing.T) {
+	svc := manifest.Resource{APIVersion: "v1", Kind: "Service", Namespace: "ns", Name: "web", Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "web"}}}}
+	pod := manifest.Resource{APIVersion: "v1", Kind: "Pod", Namespace: "ns", Name: "p1", Labels: map[string]string{"app": "web"}, Raw: map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}
+	fs, _, err := NewLiveSelectorAnalyzer().Analyze(context.Background(), Input{LiveInventory: &manifest.Inventory{Resources: []manifest.Resource{svc, pod}}, LiveChecks: selectorTestChecks()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, ok := findingByRule(fs, "HT-LIVE-SVC-003")
+	if !ok {
+		t.Fatalf("a matched ready Pod without any EndpointSlice must be reported: %+v", fs)
+	}
+	if f.VerificationStatus != findings.StatusInferred {
+		t.Fatalf("missing EndpointSlice can have several causes and must stay inferred: %+v", f)
+	}
+}
+
+func TestLiveSelectorAnalyzerInvalidSelectorIsInconclusive(t *testing.T) {
+	svc := manifest.Resource{APIVersion: "v1", Kind: "Service", Namespace: "ns", Name: "web", Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{
+		"matchExpressions": []any{map[string]any{"key": "app", "operator": "UnsupportedOperator", "values": []any{"web"}}},
+	}}}}
+	pod := manifest.Resource{APIVersion: "v1", Kind: "Pod", Namespace: "ns", Name: "p1", Labels: map[string]string{"app": "web"}, Raw: map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}
+	fs, _, err := NewLiveSelectorAnalyzer().Analyze(context.Background(), Input{LiveInventory: &manifest.Inventory{Resources: []manifest.Resource{svc, pod}}, LiveChecks: selectorTestChecks()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, ok := findingByRule(fs, "HT-LIVE-SVC-005")
+	if !ok {
+		t.Fatalf("an unsupported selector operator must not yield a definitive match result: %+v", fs)
+	}
+	if f.VerificationStatus != findings.StatusInferred {
+		t.Fatalf("an unsupported selector must remain inferred: %+v", f)
+	}
+	if hasRuleID(fs, "HT-LIVE-SVC-001") || hasRuleID(fs, "HT-LIVE-SVC-002") || hasRuleID(fs, "HT-LIVE-SVC-003") {
+		t.Fatalf("an inconclusive selector must not also produce match findings: %+v", fs)
+	}
+}
+
 func TestLiveSelectorAnalyzerReleaseIsolationServiceAMatchesPodB(t *testing.T) {
 	liveSvcA := manifest.Resource{APIVersion: "v1", Kind: "Service", Namespace: "ns", Name: "a-svc", Labels: map[string]string{"app.kubernetes.io/instance": "a", "app.kubernetes.io/managed-by": "Helm"}, Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "shared"}}}}
 	podA := manifest.Resource{APIVersion: "v1", Kind: "Pod", Namespace: "ns", Name: "a-pod", Labels: map[string]string{"app": "shared", "app.kubernetes.io/instance": "a", "app.kubernetes.io/managed-by": "Helm"}, Raw: map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}

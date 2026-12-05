@@ -137,6 +137,31 @@ func TestLiveNetworkPolicyAnalyzer_DirectionGapForLivePod(t *testing.T) {
 	}
 }
 
+func TestLiveNetworkPolicyAnalyzer_AllowAllIngressForSelectedPod(t *testing.T) {
+	pod := liveNetpolPod("web-1", "ns", map[string]string{"app": "web"})
+	np := networkPolicy("allow-all", "ns", map[string]any{"matchLabels": map[string]any{"app": "web"}}, []string{"Ingress"}, []any{map[string]any{}}, nil)
+	fs, _, err := NewLiveNetworkPolicyAnalyzer().Analyze(context.Background(), liveNetpolInput([]manifest.Resource{pod}, []manifest.Resource{np}, "", findings.CheckCompleted))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasRuleDir(fs, "HT-NETPOL-004", directionIngress) {
+		t.Fatalf("an empty ingress rule must be reported as allowing all ingress peers: %+v", fs)
+	}
+}
+
+func TestLiveNetworkPolicyAnalyzer_InvalidIPBlockReported(t *testing.T) {
+	pod := liveNetpolPod("web-1", "ns", map[string]string{"app": "web"})
+	ingress := []any{map[string]any{"from": []any{map[string]any{"ipBlock": map[string]any{"cidr": "not-a-cidr"}}}}}
+	np := networkPolicy("bad-cidr", "ns", map[string]any{"matchLabels": map[string]any{"app": "web"}}, []string{"Ingress"}, ingress, nil)
+	fs, _, err := NewLiveNetworkPolicyAnalyzer().Analyze(context.Background(), liveNetpolInput([]manifest.Resource{pod}, []manifest.Resource{np}, "", findings.CheckCompleted))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasRule(fs, "HT-NETPOL-006") {
+		t.Fatalf("an invalid live ipBlock CIDR must be reported: %+v", fs)
+	}
+}
+
 func TestLiveNetworkPolicyAnalyzer_CollectionIncompleteSkipsFindings(t *testing.T) {
 	pod := liveNetpolPod("web-1", "ns", map[string]string{"app": "web"})
 	fs, checks, err := NewLiveNetworkPolicyAnalyzer().Analyze(context.Background(), liveNetpolInput([]manifest.Resource{pod}, nil, "", findings.CheckSkipped))
@@ -151,14 +176,36 @@ func TestLiveNetworkPolicyAnalyzer_CollectionIncompleteSkipsFindings(t *testing.
 	}
 }
 
-func TestLiveNetworkPolicyAnalyzer_ReleaseScopedPods(t *testing.T) {
-	other := liveNetpolPod("other-1", "ns", map[string]string{
-		"app": "web", "app.kubernetes.io/instance": "other", "app.kubernetes.io/managed-by": "Helm",
-	})
-	mine := liveNetpolPod("mine-1", "ns", map[string]string{
-		"app": "web", "app.kubernetes.io/instance": "mine", "app.kubernetes.io/managed-by": "Helm",
-	})
-	fs, _, err := NewLiveNetworkPolicyAnalyzer().Analyze(context.Background(), liveNetpolInput([]manifest.Resource{other, mine}, nil, "mine", findings.CheckCompleted))
+func netpolOwnedPod(name, ns, ownerUID string) manifest.Resource {
+	return manifest.Resource{
+		APIVersion: "v1", Kind: "Pod", Namespace: ns, Name: name,
+		Labels: map[string]string{"app": "web"},
+		Source: manifest.SourceRef{TemplatePath: "kubernetes-api"},
+		Raw: map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{
+			"name": name, "namespace": ns, "uid": name + "-uid",
+			"ownerReferences": []any{map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": name + "-rs", "uid": ownerUID, "controller": true}},
+		}},
+	}
+}
+
+func netpolReleaseOwner(name, ns, uid, release string) manifest.Resource {
+	return manifest.Resource{
+		APIVersion: "apps/v1", Kind: "ReplicaSet", Namespace: ns, Name: name,
+		Labels:      map[string]string{"app.kubernetes.io/instance": release, "app.kubernetes.io/managed-by": "Helm"},
+		Annotations: map[string]string{"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": ns},
+		Source:      manifest.SourceRef{TemplatePath: "kubernetes-api"},
+		Raw: map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": map[string]any{
+			"name": name, "namespace": ns, "uid": uid,
+		}},
+	}
+}
+
+func TestLiveNetworkPolicyAnalyzer_ReleaseScopedPodsUseOwnerOwnership(t *testing.T) {
+	otherPod := netpolOwnedPod("other-1", "ns", "other-rs-uid")
+	minePod := netpolOwnedPod("mine-1", "ns", "mine-rs-uid")
+	otherOwner := netpolReleaseOwner("other-1-rs", "ns", "other-rs-uid", "other")
+	mineOwner := netpolReleaseOwner("mine-1-rs", "ns", "mine-rs-uid", "mine")
+	fs, _, err := NewLiveNetworkPolicyAnalyzer().Analyze(context.Background(), liveNetpolInput([]manifest.Resource{otherPod, otherOwner, minePod, mineOwner}, nil, "mine", findings.CheckCompleted))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,10 +222,37 @@ func TestLiveNetworkPolicyAnalyzer_ReleaseScopedPods(t *testing.T) {
 		}
 	}
 	if mineFinding == nil {
-		t.Fatalf("release-owned Pod should be evaluated: %+v", fs)
+		t.Fatalf("Pod owned by the requested release should be evaluated: %+v", fs)
 	}
 	if otherFinding != nil {
-		t.Fatalf("out-of-release Pod must not be reported in release-scoped analysis: %+v", fs)
+		t.Fatalf("Pod owned by another release must not be reported in release-scoped analysis: %+v", fs)
+	}
+}
+
+func TestLiveNetworkPolicyAnalyzer_ReleaseScopedPodWithUnresolvedOwnerIsExcluded(t *testing.T) {
+	pod := liveNetpolPod("web-1", "ns", map[string]string{
+		"app": "web", "app.kubernetes.io/instance": "mine", "app.kubernetes.io/managed-by": "Helm",
+	})
+	fs, _, err := NewLiveNetworkPolicyAnalyzer().Analyze(context.Background(), liveNetpolInput([]manifest.Resource{pod}, nil, "mine", findings.CheckCompleted))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRule(fs, "HT-NETPOL-001") {
+		t.Fatalf("Pod whose controller owner was not collected must not be guessed into the release: %+v", fs)
+	}
+}
+
+func TestLiveNetworkPolicyAnalyzer_EmptyNamespaceSelectorIsResolved(t *testing.T) {
+	pod := liveNetpolPod("web-1", "ns", map[string]string{"app": "web"})
+	np := networkPolicy("ns-peers", "ns", map[string]any{"matchLabels": map[string]any{"app": "web"}}, []string{"Ingress", "Egress"},
+		[]any{map[string]any{"from": []any{map[string]any{"namespaceSelector": map[string]any{}}}}},
+		[]any{map[string]any{"to": []any{map[string]any{"namespaceSelector": map[string]any{}}}}})
+	fs, _, err := NewLiveNetworkPolicyAnalyzer().Analyze(context.Background(), liveNetpolInput([]manifest.Resource{pod}, []manifest.Resource{np}, "", findings.CheckCompleted))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRule(fs, "HT-NETPOL-005") {
+		t.Fatalf("empty namespaceSelector matches every namespace and must not be reported unresolved: %+v", fs)
 	}
 }
 

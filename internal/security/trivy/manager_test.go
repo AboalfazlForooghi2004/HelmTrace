@@ -420,21 +420,53 @@ func TestPrepareOutdatedDBNonInteractiveUsesExistingDatabase(t *testing.T) {
 	}
 }
 
-func TestPrepareUpdateFailureKeepsPreviousDatabase(t *testing.T) {
+func TestPrepareUpdateFailureDoesNotSilentlyUseOutdatedDatabase(t *testing.T) {
 	fake := &fakeTrivy{version: "0.76.2", db: outdatedMeta, updateErr: errors.New("network down")}
 	prompter := &scriptedPrompter{answers: []bool{true}}
 	m := newTestManager(t, fake, prompter)
 	m.Binary = "/usr/local/bin/trivy"
 
 	prep, err := m.Prepare(context.Background())
-	if err != nil {
-		t.Fatalf("expected usable previous DB after failed update, got %v", err)
+	if err == nil {
+		t.Fatalf("failed consented update must fail instead of using stale data: %+v", prep)
 	}
-	if prep.DBUpdated || !prep.UsedOutdatedDatabase {
-		t.Fatalf("unexpected prep flags: %+v", prep)
+	if !strings.Contains(err.Error(), "simulated database download failure") {
+		t.Fatalf("expected exact update failure, got %v", err)
 	}
-	if len(prep.Warnings) != 1 || !strings.Contains(prep.Warnings[0], "simulated database download failure") {
-		t.Fatalf("expected exact update failure warning, got %v", prep.Warnings)
+	if prep.DBUpdated || prep.UsedOutdatedDatabase {
+		t.Fatalf("no scan may claim an updated or intentionally outdated database: %+v", prep)
+	}
+	var failed *findings.CheckResult
+	for i := range prep.Checks {
+		if prep.Checks[i].Name == "trivy-database" && prep.Checks[i].Status == findings.CheckFailed {
+			failed = &prep.Checks[i]
+		}
+	}
+	if failed == nil || !failed.Required {
+		t.Fatalf("failed database update must be a required failed check: %+v", prep.Checks)
+	}
+}
+
+func TestPrepareExplicitMissingBinaryDoesNotFallBackToPath(t *testing.T) {
+	fake := &fakeTrivy{version: "0.76.2", db: currentMeta}
+	prompter := &scriptedPrompter{}
+	m := newTestManager(t, fake, prompter)
+	m.Binary = "/definitely/missing/trivy"
+	lookedUp := false
+	m.LookPath = func(string) (string, error) { lookedUp = true; return "/usr/bin/trivy", nil }
+	m.Run = func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+		if name != m.Binary {
+			t.Fatalf("explicit binary must be used directly, got %q", name)
+		}
+		return nil, []byte("no such file"), errors.New("exec: no such file")
+	}
+	m.Interactive = false
+
+	if _, err := m.Prepare(context.Background()); err == nil {
+		t.Fatal("explicit missing binary must fail")
+	}
+	if lookedUp {
+		t.Fatal("explicit binary must not be resolved through PATH")
 	}
 }
 

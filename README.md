@@ -2,7 +2,7 @@
 
 HelmTrace is a Kubernetes assurance CLI that analyzes Helm charts, installed releases, and live cluster state for security, configuration, and runtime exposure issues.
 
-> **Status:** Active implementation on `feature/gate-2-helm-renderer`. Local static scan, read-only Kubernetes analyze/compare, explicitly requested Trivy image scanning with guided installation and database preflight, always-on native Kubernetes security controls (a curated Kubescape-compatible subset), RBAC/image/exposure/PVC-coverage rules, live selector/NetworkPolicy correlation, runtime listening-socket correlation from exported evidence files, conservative finding correlation, and terminal reporting are implemented. HelmTrace does not bundle or install a runtime agent. JSON/SARIF export is not implemented.
+> **Status:** Active implementation on `feature/gate-2-helm-renderer`. Local static scan, read-only Kubernetes analyze/compare, explicitly requested Trivy image scanning with guided installation and database preflight, always-on native Kubernetes security controls (a curated Kubescape-compatible subset), RBAC/image/exposure/PVC-coverage rules, live selector/NetworkPolicy correlation, runtime listening-socket correlation from exported evidence files, conservative finding correlation, and terminal reporting are implemented. HelmTrace does not bundle or install a runtime agent. Native collection uses existing Pods only. JSON/SARIF export is not implemented.
 
 ## Operating Modes
 
@@ -64,19 +64,59 @@ helmtrace compare ./my-chart --release app-a -n production
 Kubernetes-mode guarantees:
 - Respects `KUBECONFIG`, current context by default, and explicit `--kubeconfig/--context`.
 - Uses existing user identity/authorization; missing permissions are reported as check failures/skips.
-- All cluster analysis is read-only (Kubernetes API read operations; no create/update/patch/delete).
+- Default and imported-evidence modes are read-only (Kubernetes API read operations only; no create/update/patch/delete of any Kubernetes resource). Native runtime collection is opt-in with --runtime-native and uses read-only pods/exec without creating resources (see Runtime Exposure Analysis).
 
 ## Runtime Exposure Analysis (exported evidence)
 
-Runtime exposure analysis covers five areas: workloads with no applicable NetworkPolicy, undeclared listening ports, declared ports with no observed listener, listeners that appear or disappear between samples (dynamic ports), and Service selector/label collisions. The first, second, third, and fifth areas are evaluated from rendered manifests and/or live Kubernetes data. Listener observations require runtime evidence.
+Runtime exposure analysis covers five areas: workloads with no applicable NetworkPolicy, undeclared listening ports, declared ports with no observed listener, listeners that appear or disappear between samples (dynamic ports), and Service selector/label collisions. The first, second, third, and fifth areas are evaluated from rendered manifests and/or live Kubernetes data. Listener observations require runtime evidence from the one supported source:
 
-HelmTrace does **not** bundle a runtime agent, deploy privileged DaemonSets, use `pods/exec`, or mutate the cluster. Listening sockets can only be observed by a source with node-level or kernel-level visibility. An existing source such as Tetragon, Falco, or an equivalent node collector must export its observations to a JSON or YAML file, which HelmTrace ingests read-only through `--runtime-evidence <file>`.
+- **Exported evidence (`--runtime-evidence <file>`)**: available in every mode, including local/offline. An existing node-level source such as Tetragon, Falco, or an equivalent collector exports JSON/YAML socket observations, which HelmTrace ingests read-only.
+- **Native collection (`--runtime-native`)**: **opt-in.** It collects listening sockets by executing read-only commands in existing Pods through `pods/exec`. It requires `pods/exec` permission, creates no Kubernetes resources, and does not install an agent or DaemonSet. Use exported evidence when exec is unavailable.
+
+Local/offline mode never contacts a cluster. When both flags are configured, the evidence file is used and native collection is reported as skipped (disabled).
 
 ```bash
+# Exported evidence (the only supported runtime source)
 helmtrace scan ./my-chart --live --runtime-evidence ./sockets.json
 helmtrace analyze --release app-a -n production --runtime-evidence ./sockets.yaml
 helmtrace compare ./my-chart --release app-a -n production --runtime-evidence ./sockets.json
 ```
+
+### Runtime evidence model
+
+Runtime listener analysis is evidence-file only. Native collection uses read-only `pods/exec` into existing Pods. It does not create helper Pods or namespaces, does not install an agent or DaemonSet, and creates no Kubernetes resources.
+
+Exported evidence is normalized in this order: read-only file ingestion → schema and address normalization → coverage validation → runtime analyzers → report. The collector only acquires and normalizes evidence; findings, severity, verification status, and reporting stay in the analyzer/report pipeline.
+
+### TCP, UDP, IPv4, and IPv6
+
+- TCP listeners are observations in state `LISTEN`, or `kind: listener`.
+- UDP has no `LISTEN` state: export a bound/unconnected UDP socket as `kind: listener` (or `state: LISTEN`) and a connected UDP socket as `kind: client` (or a client state) so it is excluded from listener findings.
+- Valid IPv4 and IPv6 addresses are canonicalized. IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`) are reported as IPv4 (`127.0.0.1`) so the same endpoint is not counted twice.
+- An observation with neither a recognized `kind` nor a recognized state is ambiguous and skipped with a warning. An explicit `kind: client` is never treated as a listener even if the state says `LISTEN`.
+- Exported evidence may carry client sockets for context; they are never reported as listeners.
+
+### hostNetwork and shared network namespaces
+
+- Exported evidence can mark an observation `hostNetwork: true` with `networkScope: host`; findings and coverage then describe the Node-level scope.
+- A socket is attributed to a Pod only when the evidence identifies the Pod and container. HelmTrace does not fabricate container ownership from a Pod name alone.
+- Containers in one Pod share a network namespace; a socket without a resolved holding process stays Pod-level with an explicit limitation note rather than being assigned to a specific container.
+
+### Coverage semantics
+
+Each runtime target may include a coverage record per sample with one of: `inspected` (complete inspection), `partial` (some ownership/fd data unreadable), `failed` (not inspected), or `skipped` (for example an unscheduled Pod or a container with no runtime ID). Records carry a reason and, when applicable, the sanitized error.
+
+Coverage is what keeps the runtime rules honest:
+
+- A successfully inspected container with zero listeners is different from one that could not be inspected. `HT-PORT-004` only reports listeners that were actually observed.
+- `HT-PORT-005` never claims listener absence for a container without complete coverage. Partial, failed, and skipped targets are excluded and their count is reported in the check reason.
+- `HT-PORT-006` only compares distinct samples of the same identifiable runtime target (same Pod UID) that has at least two valid samples. Duplicate sample IDs are made distinct during ingestion so two occurrences are never collapsed. A Pod UID change (restart or reschedule) or too few valid samples is reported instead of claiming listener churn.
+
+### HT-PORT rules with runtime evidence
+
+- `HT-PORT-004` (Medium, Confirmed): a listener — TCP `LISTEN` or a bound UDP socket — was observed on a port no container in the Pod declares. One finding is emitted per unique Pod/container/protocol/port and aggregates every sample in which it was observed. Evidence records the Node, network namespace, and whether the socket is Pod-scoped or host-scoped. This is socket evidence, not proof of external reachability.
+- `HT-PORT-005` (Info/Low, Inferred/Confirmed): a declared TCP container port has no observed listener. Absence is claimed only for a Pod/container with complete runtime coverage; UDP/SCTP, hostNetwork Pods, partial/failed/skipped coverage, and uncovered containers are skipped rather than reported. A Service-targeted port is reported at Low/Confirmed for the sampled window.
+- `HT-PORT-006` (Info, Confirmed): a listener was present in some valid samples but not others, indicating listener churn. At least two valid samples of the same Pod UID are required.
 
 Evidence document shape (JSON or YAML; one or more samples):
 
@@ -97,27 +137,24 @@ samples:
         process: nginx
 ```
 
-Each observation identifies either a server listener (`kind: listener` or `state: LISTEN`) or a client socket. Only server listeners are candidates for exposure findings.
+Each observation identifies either a server listener (`kind: listener`, or `state: LISTEN` for TCP) or a client socket. Bound UDP sockets must be exported as `kind: listener`. Only listeners are candidates for exposure findings.
 
-Runtime findings:
-- `HT-PORT-004` (Medium, Confirmed): a listener was observed on a port no container in the Pod declares. One finding is emitted per unique Pod/container/protocol/port and aggregates every sample in which it was observed. This is socket evidence, not proof of external reachability.
-- `HT-PORT-005` (Info/Low, Inferred/Confirmed): a declared TCP container port has no observed listener. Listener absence is claimed only for a Pod/container that actually produced runtime observations; UDP/SCTP, host-network Pods, and uncovered containers are skipped rather than reported. A Service-targeted port is reported at Low/Confirmed for the sampled window.
-- `HT-PORT-006` (Info, Confirmed): a listener was present in some samples but not others, indicating listener churn. At least two samples are required.
+Client-side and ephemeral source ports are deliberately excluded from listener findings. A changing client port is normal and never reported as a dynamic listener. The report states which observations matched live Pods, how many samples were loaded, which coverage targets were incomplete, and which checks were skipped.
 
-Client-side and ephemeral source ports are deliberately excluded from listener findings. A changing client port is normal and never reported as a dynamic listener. The report states which observations matched live Pods, how many samples were loaded, and which checks were skipped.
+Exported evidence may contain multiple samples. Provide at least two distinct samples of the same Pod UID when listener-change detection is required; a single sample is reported as insufficient rather than used to claim churn.
 
 Namespace labels for live NetworkPolicy `namespaceSelector` peers are collected read-only when permitted. With Namespace access, `HT-NETPOL-005` is Confirmed when a selector matches no live namespace; without it, the peer scope is reported as Not Verified with the missing permission. The `kubernetes-api-namespaces` collection check is optional so namespace-scoped RBAC users still get a completed analysis instead of a false incomplete state.
 
-Runtime evidence has no effect on image scanning, and an unavailable or malformed evidence file is reported as skipped with the exact reason, never as a clean result. Findings are based on the evidence snapshot; HelmTrace does not verify CNI enforcement or actual network reachability.
+Runtime evidence has no effect on image scanning, and an unavailable or malformed evidence file is reported as skipped with the exact reason, never as a clean result. Native collection is reported as completed only when evidence is actually collected; collection failures are reported as failed checks. Findings are based on the observed samples; HelmTrace does not verify CNI enforcement or actual network reachability.
 
 ## Implemented Commands
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `helmtrace scan [chart-path]` | Local render + static analysis; optional live checks and optional Trivy image scanning; native Kubernetes security controls always run | `-n/--namespace`, `-f/--values`, `--set`, `--live`, `--context`, `--kubeconfig`, `--image-scan`, `--trivy-binary`, `--runtime-evidence`, `--fail-on` |
-| `helmtrace analyze [chart-path]` | Analyze rendered chart and/or installed release against live Kubernetes state (read-only); native Kubernetes security controls always run | `--release`, `-n/--namespace`, `--context`, `--kubeconfig`, `-f/--values`, `--set`, `--runtime-evidence`, `--fail-on` |
-| `helmtrace compare [chart-path]` | Compare rendered chart, installed release manifest, and live state; native Kubernetes security controls always run | `--release` (required), `-n/--namespace`, `--context`, `--kubeconfig`, `-f/--values`, `--set`, `--runtime-evidence`, `--fail-on` |
-| `helmtrace doctor` | Environment/integration diagnostics (Go/Helm versions, kube context/server, optional Trivy availability and local DB/cache presence, native Kubernetes security control catalog) | `--context`, `--kubeconfig`, `--trivy-binary` |
+| `helmtrace scan [chart-path]` | Local render + static analysis; optional live checks, exported runtime evidence, and optional Trivy image scanning; native Kubernetes security controls always run | `-n/--namespace`, `-f/--values`, `--set`, `--live`, `--context`, `--kubeconfig`, `--image-scan`, `--trivy-binary`, `--runtime-evidence`, `--runtime-native` (opt-in), `--runtime-samples`, `--runtime-interval`, `--fail-on` |
+| `helmtrace analyze [chart-path]` | Analyze rendered chart and/or installed release against live Kubernetes state (read-only); native Kubernetes security controls always run | `--release`, `-n/--namespace`, `--context`, `--kubeconfig`, `-f/--values`, `--set`, `--runtime-evidence`, `--runtime-native` (opt-in), `--runtime-samples`, `--runtime-interval`, `--fail-on` |
+| `helmtrace compare [chart-path]` | Compare rendered chart, installed release manifest, and live state; native Kubernetes security controls always run | `--release` (required), `-n/--namespace`, `--context`, `--kubeconfig`, `-f/--values`, `--set`, `--runtime-evidence`, `--runtime-native` (opt-in), `--runtime-samples`, `--runtime-interval`, `--fail-on` |
+| `helmtrace doctor` | Environment/integration diagnostics (Go/Helm versions, kube context/server, optional Trivy availability and local DB/cache presence, disabled native helper-Pod status, native Kubernetes security control catalog) | `--context`, `--kubeconfig`, `--trivy-binary` |
 | `helmtrace version` | Print version | - |
 
 Global flags: `--no-color`, `--compact`, `--verbose`.
@@ -126,7 +163,7 @@ The full report starts with a severity summary and finding counts by category, t
 
 The report header shows the effective configuration used for the analysis: chart version, values file paths, and the count of `--set` overrides. Override values themselves are never printed because they can contain secrets.
 
-`--fail-on` accepts `critical`, `high`, `medium` (default), `low`, `info`, or `none`. Incomplete/failed required checks still exit `4` regardless of this setting.
+`--fail-on` accepts `critical`, `high`, `medium` (default), `low`, `info`, or `none`. Any failed check or any skipped required check still exits `4` regardless of this setting.
 
 ## Image Scanning with Trivy
 
@@ -164,7 +201,7 @@ Every finding includes:
 - **Verification status**: `Confirmed`, `Inferred`, or `Not Verified`.
 - **Evidence source**: manifest/API/scanner/file reference and detail.
 
-Checks are reported as `completed`, `skipped`, `failed`, or `not_applicable`. Required incomplete checks produce exit code 4.
+Checks are reported as `completed`, `skipped`, `failed`, or `not_applicable`. Any failed check, or any skipped required check, produces exit code 4.
 
 Finding categories are separate from severity and are shared by native analyzers and scanner adapters: `VULNERABILITY`, `SECURITY`, `MISCONFIG`, `NETWORK`, `RBAC`, `RELIABILITY`, `STORAGE`, and `COMPLIANCE`. Severity is the risk level; category is the kind of issue. Original scanner rule IDs and sources are preserved (`HT-*`, `KS-C-*`, `TRIVY-*`, with `Source` set to `HelmTrace` or `Trivy`). INFO findings are informational and are not counted as security vulnerabilities.
 
@@ -172,7 +209,7 @@ Finding categories are separate from severity and are shared by native analyzers
 
 | Code | Meaning |
 |---|---|
-| 0 | Analysis completed; no findings at/above threshold and no incomplete required checks |
+| 0 | Analysis completed; no findings at/above threshold and no failed or incomplete required checks |
 | 1 | Findings at or above severity threshold |
 | 2 | Invalid arguments or configuration |
 | 3 | Operational error (render failed, unexpected internal error) |
@@ -184,7 +221,7 @@ Finding categories are separate from severity and are shared by native analyzers
 - Static analyzers:
   - Security: HT-SEC-001..012 (privileged, root, escalation, host namespaces, hostPath, dangerous capabilities, embedded credentials, missing limits, missing `runAsNonRoot`).
   - Service exposure: HT-SVC-001..006 (empty selector, no match, multi-workload, overlap, NodePort, LoadBalancer/externalIPs).
-  - Ports: HT-PORT-001..003 static declaration/targetPort consistency; HT-PORT-004..006 runtime listener correlation (undeclared listener, missing listener, dynamic listener) from exported evidence.
+  - Ports: HT-PORT-001..003 static declaration/targetPort consistency; HT-PORT-004..006 runtime listener correlation (undeclared listener, missing listener, dynamic listener) from exported runtime evidence.
   - NetworkPolicy: HT-NETPOL-001..006.
   - RBAC: HT-RBAC-001..005 (wildcards, Secrets access, escalation/exec privileges, cluster-admin bindings, missing role references).
   - Images: HT-IMG-001..002 (`latest`, missing tag/digest).
@@ -192,7 +229,7 @@ Finding categories are separate from severity and are shared by native analyzers
 - Findings receive stable IDs and conservative same-resource correlation (for example, privileged + escalation + dangerous capability).
 - Read-only Kubernetes collection: Namespaces (optional; enables NetworkPolicy `namespaceSelector` resolution), Pods, Services, EndpointSlices, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs, NetworkPolicies, ServiceAccounts, Roles, RoleBindings.
 - Live selector/backend analysis: HT-LIVE-SVC-001..007 with conservative EndpointSlice/readiness/ownership handling. Live NetworkPolicy analysis resolves `namespaceSelector` peers against collected Namespace labels where available; HT-NETPOL-005 is Not Verified without that data and Confirmed when a selector matches no live namespace.
-- Runtime listener correlation: `--runtime-evidence <file>` loads operator-exported JSON/YAML socket observations through the read-only `runtime.Collector` / `FileCollector` interface and correlates them with live Pods. HT-PORT-004 aggregates repeated samples per listener; HT-PORT-005 never claims absence for uncovered containers, UDP/SCTP, or host-network Pods; HT-PORT-006 detects listener changes across samples. Client-side ephemeral ports are excluded, and no agent is installed or executed.
+- Runtime listener correlation: `--runtime-evidence <file>` loads operator-exported JSON/YAML socket observations through the read-only `runtime.FileCollector` interface and is the only runtime source in every mode. Native collection (`--runtime-native`) supports time-separated sampling with `--runtime-samples` (default 2) and `--runtime-interval` (default 5s). Evidence uses the existing sample/observation/per-target coverage model and the existing analyzer pipeline. HT-PORT-004 aggregates repeated samples per listener and includes bound UDP sockets; HT-PORT-005 never claims absence for uncovered containers, UDP/SCTP, host-network Pods, or partial/failed coverage; HT-PORT-006 requires at least two valid samples of the same Pod UID. Client-side ephemeral ports are excluded, and no agent or DaemonSet is installed.
 - Drift analysis: HT-DRIFT-001..003, with collection-status and ownership-aware conservatism. Drift requires an installed release (`analyze --release`/`compare`); `scan --live` runs selector/backend live checks only because scan does not establish release ownership.
 - Explicitly requested Trivy image scanning (`--image-scan`): discovers container images from rendered manifests and scans them with `vuln,misconfig`. Trivy is resolved from an explicit `--trivy-binary`, `PATH`, or a previous HelmTrace-managed install. When Trivy is missing and the terminal is interactive, HelmTrace offers a checksum-verified download of the official GitHub release into a user-local directory and initializes the vulnerability database only after confirmation. Database preflight uses Trivy's own `version --format json` metadata; missing or outdated databases trigger confirmation prompts. Scans always run with `--skip-db-update --skip-java-db-update` and the resolved cache directory. A requested image scan that cannot execute is reported as incomplete, never clean. The adapter also implements the generic `security.Scanner` interface with an explicit image list (`ScanInput.Images`), returning per-image failures as an error.
 - Native Kubernetes security controls (always on): KS-C-0017, KS-C-0018, KS-C-0034, KS-C-0044, KS-C-0056, and KS-C-0062 are evaluated directly by HelmTrace against rendered/release manifests in `scan`, `analyze`, and `compare`, or against live-only resources in `analyze` when no chart/release manifest is available. This is a curated native subset of Kubescape-compatible control semantics, not the full Kubescape engine or framework. Findings preserve the Kubescape control ID, framework names, severity, resource, namespace, evidence, and remediation. No Kubescape binary, Go library, or framework download is used; findings are attributed to HelmTrace with `KS-` rule IDs and state that Kubescape was not executed.
@@ -210,12 +247,12 @@ Integration tests use local fixture charts under `testdata/charts`; they do not 
 
 ## Known Limitations
 
-- **Trivy**: image scanning requires `--image-scan` and a usable Trivy installation. Direct Trivy Go library integration is not implemented: Trivy exposes a large, fast-moving engine API with its own DB/image/cache lifecycle, and embedding it was not adopted without a verified dependency and compatibility plan. Rendered-manifest config scanning is covered by HelmTrace's native analyzers. HelmTrace can install Trivy only interactively, into a user-local cache directory; it never uses sudo, system packages, or silent downloads. A cached outdated database can still be used after the user declines an update when Trivy accepts it, but the report warns and includes its last-updated timestamp. If Trivy rejects the cached database (for example due to schema incompatibility), the per-image scans fail and the result is incomplete.
+- **Trivy**: image scanning requires `--image-scan` and a usable Trivy installation. Direct Trivy Go library integration is not implemented: Trivy exposes a large, fast-moving engine API with its own DB/image/cache lifecycle, and embedding it was not adopted without a verified dependency and compatibility plan. Rendered-manifest config scanning is covered by HelmTrace's native analyzers. HelmTrace can install Trivy only interactively, into a user-local cache directory; it never uses sudo, system packages, or silent downloads. A cached outdated database can still be used after the user declines an update when Trivy accepts it, but the report warns and includes its last-updated timestamp. If the user accepts an update and it fails, the scan fails instead of silently using stale data. If Trivy rejects the cached database (for example due to schema incompatibility), the per-image scans fail and the result is incomplete.
 - **Native Kubernetes controls**: the integration is a native, curated implementation of six Kubescape control semantics, not the full Kubescape engine or framework library. It does not execute the Kubescape binary or import Kubescape packages, and it does not download frameworks. Live API coverage is limited to `analyze` without a chart/release manifest (to avoid duplicate findings); `scan --live` and manifest-based flows use rendered/release manifests.
 - **Images**: reference/tag analysis and optional Trivy scanning only. Images are never pulled by HelmTrace itself, and image signatures are not verified.
 - **PVC warning**: HT-PVC-001 considers all rendered manifests, including Helm hooks and CRDs. Storage provisioned by operators, admission controllers, or resources outside the chart may still not be visible, so absence from the inventory is reported as inferred/informational, not as a vulnerability.
 - **Hooks and CRDs**: hook resources are statically analyzed but their lifecycle is not simulated: HelmTrace does not execute hooks or model resources they create at runtime (for example, a pre-install Job that generates a ConfigMap). CRDs in `crds/` are not templated by Helm, so chart values cannot affect their content; CRDs defined in templates instead are rendered normally and also analyzed. Helm's local `lookup` function returns empty and default capabilities are used, so templates that depend on live cluster state may render differently than during an install.
-- **Runtime collectors/eBPF**: HelmTrace does not bundle or install a runtime agent and does not use eBPF, `pods/exec`, or privileged DaemonSets. Listening-socket checks require an existing node-level source (Tetragon, Falco, or equivalent) to export JSON/YAML evidence and require live Pod data for correlation. Without evidence, runtime checks are reported as skipped/not verified. Evidence reflects the sampling window only; external reachability and CNI enforcement are not verified.
+- **Runtime collection/eBPF**: HelmTrace does not bundle or install a runtime agent and does not use eBPF or privileged DaemonSets. Native collection uses read-only `pods/exec` into existing Pods, creates no Kubernetes resources, and requires `pods/exec` permission. It performs `--runtime-samples` time-separated rounds (default 2) separated by `--runtime-interval` (default 5s), refreshing Pod inventory each round. Exported JSON/YAML evidence with `--runtime-evidence` remains supported in every mode. HelmTrace does not ingest network-flow or packet-drop telemetry, so CNI enforcement and actual traffic reachability are never verified. Evidence reflects the sampling window only.
 - **NetworkPolicy**: static and live manifest/API analysis only. Live `namespaceSelector` peers are resolved against Namespace labels when Namespace access is granted; otherwise peer scope is Not Verified. HelmTrace does not prove CNI enforcement, actual traffic reachability, or runtime allow/deny behavior.
 - **RBAC**: static manifest analysis only. Does not evaluate live authorization decisions or effective permissions after aggregation; ClusterRoles/ClusterRoleBindings are analyzed only when present in rendered/release manifests, and live collection is namespace-scoped.
 - **Service exposure**: static declarations only. HelmTrace does not verify firewalls, cloud load balancers, or actual external reachability.
@@ -226,4 +263,4 @@ Integration tests use local fixture charts under `testdata/charts`; they do not 
 
 ## Safety
 
-HelmTrace is read-only. It does not install/upgrade/uninstall charts, mutate Kubernetes resources, create RBAC/credentials, or execute remediation actions.
+HelmTrace is read-only by default: it does not install/upgrade/uninstall charts, mutate application resources, create RBAC/credentials, or execute remediation actions. Default and imported-evidence modes perform Kubernetes API read operations only and create no resources. Native runtime collection (`--runtime-native`) is opt-in and uses read-only `pods/exec` into existing Pods; it creates no Kubernetes resources but requires `pods/exec` permission.

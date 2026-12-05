@@ -2,10 +2,13 @@ package report
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/helmtrace/helmtrace/internal/analyzer"
+	"github.com/helmtrace/helmtrace/internal/collector/manifest"
 	"github.com/helmtrace/helmtrace/internal/findings"
 )
 
@@ -248,5 +251,142 @@ func TestSanitizeRedactsSecret(t *testing.T) {
 	}
 	if !strings.Contains(got, "[REDACTED]") {
 		t.Fatalf("expected redaction marker, got %q", got)
+	}
+}
+
+func TestSanitizePreservesSafeAutomountBooleans(t *testing.T) {
+	for _, input := range []string{
+		"container=app securityContext.automountServiceAccountToken=true",
+		"container=app securityContext.automountServiceAccountToken=false",
+		"serviceAccount.automountServiceAccountToken=<unset>",
+		"automountServiceAccountToken=<unset>",
+	} {
+		if got := sanitize(input); got != input {
+			t.Fatalf("safe configuration changed: input=%q got=%q", input, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsCompleteCredentialKeys(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		secrets []string
+	}{
+		{"password=hunter2 token=abc", []string{"hunter2", "abc"}},
+		{"db_password=first client_secret=second", []string{"first", "second"}},
+		{`{"token":"json-secret","api_key":"key-secret"}`, []string{"json-secret", "key-secret"}},
+		{"Authorization: Bearer header-secret", []string{"header-secret"}},
+		{"token=first token=second", []string{"first", "second"}},
+	} {
+		got := sanitize(tc.input)
+		for _, secret := range tc.secrets {
+			if strings.Contains(got, secret) {
+				t.Fatalf("secret %q leaked in %q (from %q)", secret, got, tc.input)
+			}
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("expected redaction marker in %q", got)
+		}
+	}
+}
+
+func TestSanitizeDoesNotRedactUnrelatedCamelCaseFields(t *testing.T) {
+	input := "serviceAccountTokenAudience=api tokenPath=/var/run/secrets/token"
+	got := sanitize(input)
+	if got != input {
+		t.Fatalf("unrelated camelCase fields were altered: input=%q got=%q", input, got)
+	}
+}
+
+// The NetworkPolicy recommendation must not suggest a HelmTrace capability that
+// does not exist. HelmTrace ingests exported listening-socket evidence only; it
+// does not ingest network-flow or packet-drop telemetry.
+func TestRenderNetworkPolicyRecommendationDoesNotImplyFlowEnforcementEvidence(t *testing.T) {
+	pod := manifest.Resource{
+		APIVersion: "v1", Kind: "Pod", Namespace: "ns", Name: "app-1",
+		Labels: map[string]string{"app": "app"},
+		Raw: map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{
+			"name": "app-1", "namespace": "ns",
+		}},
+	}
+	fs, _, err := analyzer.NewLiveNetworkPolicyAnalyzer().Analyze(context.Background(), analyzer.Input{
+		Namespace:        "ns",
+		LiveInventory:    &manifest.Inventory{Resources: []manifest.Resource{pod}},
+		LiveAllResources: []manifest.Resource{pod},
+		LiveChecks: []findings.CheckResult{
+			{Name: "kubernetes-api-pods", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI},
+			{Name: "kubernetes-api-networkpolicies", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var finding findings.Finding
+	found := false
+	for _, f := range fs {
+		if f.RuleID == "HT-NETPOL-001" {
+			finding = f
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected HT-NETPOL-001, got %+v", fs)
+	}
+
+	r := NewTerminalReporter(TerminalOptions{})
+	var buf bytes.Buffer
+	if err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{Namespace: "ns", Mode: "analyze"},
+		GeneratedAt: time.Now(),
+		Findings:    []findings.Finding{finding},
+		Checks: []findings.CheckResult{
+			{Name: "live-networkpolicy-analysis", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "HelmTrace does not verify CNI dataplane enforcement") {
+		t.Fatalf("recommendation must state the capability gap explicitly: %q", out)
+	}
+	if strings.Contains(out, "verify enforcement with runtime network-flow evidence") {
+		t.Fatalf("recommendation must not imply HelmTrace can verify flow enforcement: %q", out)
+	}
+	if strings.Contains(out, "--runtime-evidence") {
+		t.Fatalf("recommendation must not imply exported runtime evidence verifies CNI enforcement: %q", out)
+	}
+}
+
+func TestRenderCompactIncludesCheckErrors(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{Compact: true})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target: findings.AnalysisTarget{Mode: "scan"},
+		Checks: []findings.CheckResult{{
+			Name: "trivy", Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic,
+			Reason: "scan failed", Error: "exec: permission denied",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `error="exec: permission denied"`) {
+		t.Fatalf("compact output must retain check errors: %q", buf.String())
+	}
+}
+
+func TestRenderCompactWarnsAboutUnrecognizedCheckStatus(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{Compact: true})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target: findings.AnalysisTarget{Mode: "scan"},
+		Checks: []findings.CheckResult{{Name: "mystery", Status: findings.CheckStatus("unknown")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "unrecognized_status_records=1") {
+		t.Fatalf("compact output must surface unreconciled statuses: %q", buf.String())
 	}
 }
