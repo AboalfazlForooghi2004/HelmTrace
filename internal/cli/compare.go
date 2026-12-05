@@ -236,6 +236,8 @@ func collectionCheckNameForKindPublic(kind string) string {
 		return "kubernetes-api-daemonsets"
 	case "replicaset", "replicasets":
 		return "kubernetes-api-replicasets"
+	case "horizontalpodautoscaler", "horizontalpodautoscalers":
+		return "kubernetes-api-horizontalpodautoscalers"
 	case "job", "jobs":
 		return "kubernetes-api-jobs"
 	case "cronjob", "cronjobs":

@@ -8,6 +8,7 @@ import (
 	"github.com/helmtrace/helmtrace/internal/collector/manifest"
 	"github.com/helmtrace/helmtrace/internal/findings"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -106,6 +107,7 @@ func (c *Collector) CollectAll(ctx context.Context, namespace string) (*Collecti
 		{name: "serviceaccounts", fn: c.collectServiceAccounts},
 		{name: "roles", fn: c.collectRoles},
 		{name: "rolebindings", fn: c.collectRoleBindings},
+		{name: "horizontalpodautoscalers", fn: c.collectHorizontalPodAutoscalers},
 	}
 	for _, f := range fetches {
 		items, err := f.fn(ctx, ns)
@@ -401,6 +403,18 @@ func (c *Collector) collectReplicaSets(ctx context.Context, ns string) ([]manife
 	out := make([]manifest.Resource, 0, len(list.Items))
 	for i := range list.Items {
 		out = append(out, replicaSetResource(&list.Items[i]))
+	}
+	return out, nil
+}
+
+func (c *Collector) collectHorizontalPodAutoscalers(ctx context.Context, ns string) ([]manifest.Resource, error) {
+	list, err := c.client.AutoscalingV2().HorizontalPodAutoscalers(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]manifest.Resource, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, horizontalPodAutoscalerResource(&list.Items[i]))
 	}
 	return out, nil
 }
@@ -811,13 +825,19 @@ func resourceListRaw(list corev1.ResourceList) map[string]any {
 }
 
 func deploymentResource(d *appsv1.Deployment) manifest.Resource {
-	raw := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": metaRaw(d.ObjectMeta),
-		"spec": map[string]any{"selector": selectorRaw(d.Spec.Selector), "template": podTemplateRaw(d.Spec.Template)}}
+	spec := map[string]any{"selector": selectorRaw(d.Spec.Selector), "template": podTemplateRaw(d.Spec.Template)}
+	if d.Spec.Replicas != nil {
+		spec["replicas"] = int(*d.Spec.Replicas)
+	}
+	raw := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": metaRaw(d.ObjectMeta), "spec": spec}
 	return baseResource("apps/v1", "Deployment", d.Namespace, d.Name, d.Labels, d.Annotations, raw)
 }
 func statefulSetResource(s *appsv1.StatefulSet) manifest.Resource {
-	raw := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": metaRaw(s.ObjectMeta),
-		"spec": map[string]any{"selector": selectorRaw(s.Spec.Selector), "template": podTemplateRaw(s.Spec.Template)}}
+	spec := map[string]any{"selector": selectorRaw(s.Spec.Selector), "template": podTemplateRaw(s.Spec.Template)}
+	if s.Spec.Replicas != nil {
+		spec["replicas"] = int(*s.Spec.Replicas)
+	}
+	raw := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": metaRaw(s.ObjectMeta), "spec": spec}
 	return baseResource("apps/v1", "StatefulSet", s.Namespace, s.Name, s.Labels, s.Annotations, raw)
 }
 func daemonSetResource(d *appsv1.DaemonSet) manifest.Resource {
@@ -826,9 +846,25 @@ func daemonSetResource(d *appsv1.DaemonSet) manifest.Resource {
 	return baseResource("apps/v1", "DaemonSet", d.Namespace, d.Name, d.Labels, d.Annotations, raw)
 }
 func replicaSetResource(r *appsv1.ReplicaSet) manifest.Resource {
-	raw := map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": metaRaw(r.ObjectMeta),
-		"spec": map[string]any{"selector": selectorRaw(r.Spec.Selector), "template": podTemplateRaw(r.Spec.Template)}}
+	spec := map[string]any{"selector": selectorRaw(r.Spec.Selector), "template": podTemplateRaw(r.Spec.Template)}
+	if r.Spec.Replicas != nil {
+		spec["replicas"] = int(*r.Spec.Replicas)
+	}
+	raw := map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": metaRaw(r.ObjectMeta), "spec": spec}
 	return baseResource("apps/v1", "ReplicaSet", r.Namespace, r.Name, r.Labels, r.Annotations, raw)
+}
+
+func horizontalPodAutoscalerResource(h *autoscalingv2.HorizontalPodAutoscaler) manifest.Resource {
+	spec := map[string]any{}
+	if h.Spec.ScaleTargetRef.Name != "" {
+		spec["scaleTargetRef"] = map[string]any{
+			"apiVersion": h.Spec.ScaleTargetRef.APIVersion,
+			"kind":       h.Spec.ScaleTargetRef.Kind,
+			"name":       h.Spec.ScaleTargetRef.Name,
+		}
+	}
+	raw := map[string]any{"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": metaRaw(h.ObjectMeta), "spec": spec}
+	return baseResource("autoscaling/v2", "HorizontalPodAutoscaler", h.Namespace, h.Name, h.Labels, h.Annotations, raw)
 }
 func jobResource(j *batchv1.Job) manifest.Resource {
 	raw := map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": metaRaw(j.ObjectMeta),

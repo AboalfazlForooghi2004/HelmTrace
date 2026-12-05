@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/helmtrace/helmtrace/internal/collector/manifest"
@@ -39,6 +40,8 @@ func (a *DriftAnalyzer) Analyze(_ context.Context, input Input) ([]findings.Find
 	var out []findings.Finding
 	var checks []findings.CheckResult
 	complete := true
+	hpaResources := hpaResourcesFrom(input.LiveAllResources)
+	var hpaExcluded []string
 
 	keys := map[string]bool{}
 	for k := range renderedByID {
@@ -99,7 +102,14 @@ func (a *DriftAnalyzer) Analyze(_ context.Context, input Input) ([]findings.Find
 			checks = append(checks, findings.CheckResult{Name: "drift-kind-" + strings.ToLower(kind), Status: status, VerificationMethod: findings.VerificationKubernetesAPI, Reason: fmt.Sprintf("collection for kind %s is %s; cannot confirm drift comparison", kind, statusOrUnknown(kindKnown, kindStatus))})
 			continue
 		}
-		diffs := compareResource(r, l)
+		hpaManaged := false
+		if isReplicaWorkloadKind(kind) {
+			hpaManaged = isHPAManaged(r.APIVersion, kind, r.Namespace, r.Name, hpaResources)
+			if hpaManaged && replicaCountsDiffer(r, l) {
+				hpaExcluded = append(hpaExcluded, manifestRef(r))
+			}
+		}
+		diffs := compareResource(r, l, hpaManaged)
 		if len(diffs) == 0 {
 			continue
 		}
@@ -108,6 +118,13 @@ func (a *DriftAnalyzer) Analyze(_ context.Context, input Input) ([]findings.Find
 			"Review chart values/templates or live changes; confirm whether drift is intentional. Static vs kubernetes-api comparison only."))
 	}
 
+	if len(hpaExcluded) > 0 {
+		checks = append(checks, findings.CheckResult{Name: "drift-hpa-replica-exclusion", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: fmt.Sprintf("HPA-managed workloads excluded from replica drift comparison: %s", strings.Join(hpaExcluded, ", "))})
+	}
+	hpaStatus, hpaKnown := collectionStatusForKind(input.LiveChecks, "HorizontalPodAutoscaler")
+	if hpaKnown && hpaStatus != findings.CheckCompleted {
+		checks = append(checks, findings.CheckResult{Name: "drift-kind-horizontalpodautoscaler", Status: hpaStatus, VerificationMethod: findings.VerificationKubernetesAPI, Required: false, Reason: fmt.Sprintf("HPA collection was %s; replica drift exclusions may be incomplete", hpaStatus)})
+	}
 	status := findings.CheckCompleted
 	reason := fmt.Sprintf("compared %d rendered and %d live resources", len(input.RenderedInventory.Resources), len(input.LiveInventory.Resources))
 	if !complete {
@@ -149,6 +166,8 @@ func collectionCheckNameForKind(kind string) string {
 		return "kubernetes-api-daemonsets"
 	case "replicaset", "replicasets":
 		return "kubernetes-api-replicasets"
+	case "horizontalpodautoscaler", "horizontalpodautoscalers":
+		return "kubernetes-api-horizontalpodautoscalers"
 	case "job", "jobs":
 		return "kubernetes-api-jobs"
 	case "cronjob", "cronjobs":
@@ -219,7 +238,7 @@ func driftFindingLive(ruleID, title string, sev findings.Severity, r manifest.Re
 	return f
 }
 
-func compareResource(rendered, live manifest.Resource) []string {
+func compareResource(rendered, live manifest.Resource, suppressReplicas bool) []string {
 	var diffs []string
 	// Compare selected meaningful fields to avoid noise from server-managed fields.
 	if strings.EqualFold(rendered.Kind, "Service") {
@@ -261,6 +280,25 @@ func compareResource(rendered, live manifest.Resource) []string {
 			}
 		}
 	}
+	if isReplicaWorkloadKind(rendered.Kind) {
+		rspec, _ := rendered.Raw["spec"].(map[string]any)
+		lspec, _ := live.Raw["spec"].(map[string]any)
+		rn, rValid := parseReplicaCount(rspec)
+		ln, lValid := parseReplicaCount(lspec)
+		if !rValid || !lValid {
+			rRaw := rawReplicaValue(rspec)
+			lRaw := rawReplicaValue(lspec)
+			if rRaw == nil {
+				rRaw = 1
+			}
+			if lRaw == nil {
+				lRaw = 1
+			}
+			diffs = append(diffs, fmt.Sprintf("spec.replicas rendered=%v live=%v", rRaw, lRaw))
+		} else if rn != ln && !suppressReplicas {
+			diffs = append(diffs, fmt.Sprintf("spec.replicas rendered=%d live=%d", rn, ln))
+		}
+	}
 	return diffs
 }
 
@@ -291,4 +329,104 @@ func containerImagesSummary(cs []containerSpec) string {
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ",")
+}
+
+func isReplicaWorkloadKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "deployment", "statefulset", "replicaset":
+		return true
+	default:
+		return false
+	}
+}
+
+func hpaResourcesFrom(resources []manifest.Resource) []manifest.Resource {
+	var out []manifest.Resource
+	for _, r := range resources {
+		if strings.EqualFold(r.Kind, "HorizontalPodAutoscaler") {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func isHPAManaged(workloadAPIVersion, workloadKind, namespace, name string, hpas []manifest.Resource) bool {
+	for _, h := range hpas {
+		if namespace != "" && h.Namespace != "" && h.Namespace != namespace {
+			continue
+		}
+		spec, _ := h.Raw["spec"].(map[string]any)
+		ref, _ := spec["scaleTargetRef"].(map[string]any)
+		if ref == nil {
+			continue
+		}
+		if !strings.EqualFold(stringValue(ref["kind"]), workloadKind) {
+			continue
+		}
+		if stringValue(ref["name"]) != name {
+			continue
+		}
+		if apiGroup(stringValue(ref["apiVersion"])) != apiGroup(workloadAPIVersion) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func replicaCountsDiffer(rendered, live manifest.Resource) bool {
+	rspec, _ := rendered.Raw["spec"].(map[string]any)
+	lspec, _ := live.Raw["spec"].(map[string]any)
+	rn, rValid := parseReplicaCount(rspec)
+	ln, lValid := parseReplicaCount(lspec)
+	if !rValid || !lValid {
+		return true
+	}
+	return rn != ln
+}
+
+func parseReplicaCount(spec map[string]any) (int, bool) {
+	if spec == nil {
+		return 1, true
+	}
+	v, present := spec["replicas"]
+	if !present || v == nil {
+		return 1, true
+	}
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int32:
+		return int(n), true
+	case int64:
+		return int(n), true
+	case float64:
+		if n != float64(int(n)) {
+			return 0, false
+		}
+		return int(n), true
+	case float32:
+		if n != float32(int(n)) {
+			return 0, false
+		}
+		return int(n), true
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
+}
+
+func rawReplicaValue(spec map[string]any) any {
+	if spec == nil {
+		return nil
+	}
+	if v, ok := spec["replicas"]; ok {
+		return v
+	}
+	return nil
 }

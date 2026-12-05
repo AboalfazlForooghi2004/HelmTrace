@@ -9,6 +9,7 @@ import (
 	"github.com/helmtrace/helmtrace/internal/collector/manifest"
 	"github.com/helmtrace/helmtrace/internal/findings"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -272,5 +273,50 @@ func TestCollectorPreservesServiceAccountAutomountAndProjectedTokenMetadata(t *t
 	mount, _ := mounts[0].(map[string]any)
 	if mount["mountPath"] != "/var/run/token" || mount["readOnly"] != true {
 		t.Fatalf("volume mount metadata not preserved: %+v", mount)
+	}
+}
+
+func TestCollectorPreservesDeploymentReplicas(t *testing.T) {
+	replicas := int32(2)
+	client := fake.NewSimpleClientset(
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "ns"}, Spec: appsv1.DeploymentSpec{Replicas: &replicas, Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "nginx:1.27"}}}}}},
+	)
+	c := NewCollector(client)
+	res, err := c.Collect(context.Background(), Options{Namespace: "ns"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKind := map[string]manifest.Resource{}
+	for _, r := range res.Inventory.Resources {
+		byKind[r.Kind+"/"+r.Name] = r
+	}
+	spec := byKind["Deployment/web"].Raw["spec"].(map[string]any)
+	if spec["replicas"] != 2 {
+		t.Fatalf("replicas not preserved: %+v", spec)
+	}
+}
+
+func TestCollectorCollectsHPA(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		&autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "web-hpa", Namespace: "ns"}, Spec: autoscalingv2.HorizontalPodAutoscalerSpec{ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "web"}}},
+	)
+	c := NewCollector(client)
+	res, err := c.CollectAll(context.Background(), "ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range res.AllResources {
+		if r.Kind == "HorizontalPodAutoscaler" && r.Name == "web-hpa" {
+			found = true
+			spec, _ := r.Raw["spec"].(map[string]any)
+			ref, _ := spec["scaleTargetRef"].(map[string]any)
+			if ref["name"] != "web" || ref["kind"] != "Deployment" {
+				t.Fatalf("HPA target not preserved: %+v", r.Raw)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("HPA not collected: %+v", res.AllResources)
 	}
 }
