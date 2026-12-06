@@ -1,0 +1,19 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-child-post-install
+  annotations:
+    "helm.sh/hook": post-install
+    "helm.sh/hook-delete-policy": hook-succeeded
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        app: child-hook
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: child-hook
+          image: busybox:1.36
+          command: ["sh", "-c", "echo child hook"]

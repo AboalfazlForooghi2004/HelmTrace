@@ -5,4 +5,6 @@
 .DS_Store
 HelmTrace-BRD.md
 HelmTrace-PRD.md
-implentplan.md
+implentplan*.md
+/complete/*
+/.freebuff

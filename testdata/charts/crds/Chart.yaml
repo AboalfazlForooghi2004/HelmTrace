@@ -1,0 +1,5 @@
+apiVersion: v2
+name: crds-chart
+version: 0.1.0
+type: application
+description: Fixture chart with CRDs in crds/ plus normal resources.

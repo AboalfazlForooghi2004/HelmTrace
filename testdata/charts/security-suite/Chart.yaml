@@ -1,0 +1,5 @@
+apiVersion: v2
+name: security-suite
+description: Fixture chart exercising HelmTrace security, image, exposure, and RBAC rules
+version: 0.1.0
+appVersion: "1.0"

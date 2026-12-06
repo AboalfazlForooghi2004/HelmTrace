@@ -1,0 +1,5 @@
+apiVersion: v2
+name: duplicate-crds
+version: 0.1.0
+type: application
+description: Fixture chart with the same CRD in the parent and subchart crds directories.

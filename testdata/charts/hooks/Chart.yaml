@@ -1,0 +1,5 @@
+apiVersion: v2
+name: hooks-chart
+version: 0.1.0
+type: application
+description: Fixture chart with pre-install and post-install Helm hooks plus normal resources.
