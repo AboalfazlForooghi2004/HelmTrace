@@ -14,12 +14,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/Masterminds/semver/v3"
 
 	"github.com/helmtrace/helmtrace/internal/findings"
 	"golang.org/x/term"
@@ -94,11 +97,15 @@ type DatabaseStatus struct {
 
 // Preparation describes the resolved Trivy installation and database state.
 type Preparation struct {
-	BinaryPath   string
-	BinarySource string
-	Version      string
-	CacheDir     string
-	Database     DatabaseStatus
+	BinaryPath       string
+	BinarySource     string
+	Version          string
+	CacheDir         string
+	LatestVersion    string
+	UpdateAvailable  bool
+	TrivyDownloadURL string
+	VersionCheck     *VersionCheck
+	Database         DatabaseStatus
 	// DBUpdated is true when the vulnerability database was downloaded or
 	// updated during this invocation.
 	DBUpdated bool
@@ -108,6 +115,12 @@ type Preparation struct {
 	// Warnings are user-facing, non-fatal messages (for example, an outdated
 	// database used after a declined update).
 	Warnings []string
+	// DBRepository is the repository that successfully initialized or updated
+	// the vulnerability database.
+	DBRepository string
+	// DBRepositoryAttempts records every repository attempted during a database
+	// download, together with its error.
+	DBRepositoryAttempts []DatabaseRepositoryAttempt
 	// Checks reports installation and database status. Failed setup checks are
 	// required so a requested image scan never appears clean.
 	Checks []findings.CheckResult
@@ -133,6 +146,24 @@ type Manager struct {
 	Now         func() time.Time
 
 	ReleaseAPIURL string
+
+	// DBRepository is an optional primary database repository override.
+	DBRepository string
+	// DBRepositories is an optional ordered list of database repositories to
+	// attempt. When empty, DatabaseRepositories and then the built-in defaults
+	// are used.
+	DBRepositories []string
+	// DatabaseRepositories is an alias for DBRepositories, accepted for
+	// configuration compatibility.
+	DatabaseRepositories []string
+
+	// ProxyURL optionally overrides the HTTP/HTTPS proxy used for HelmTrace's
+	// own downloads. When empty, standard HTTP_PROXY/HTTPS_PROXY/NO_PROXY
+	// environment variables are honored.
+	ProxyURL string
+	// DownloadTimeout optionally overrides the timeout for HelmTrace's own
+	// downloads. Zero means the default of five minutes.
+	DownloadTimeout time.Duration
 }
 
 const (
@@ -146,12 +177,27 @@ Would you like HelmTrace to download and install Trivy
 and initialize its vulnerability database?`
 )
 
+// DatabaseRepositoryAttempt records one repository attempt during a database
+// download.
+type DatabaseRepositoryAttempt struct {
+	Repository string `json:"repository"`
+	Error      string `json:"error,omitempty"`
+}
+
+// defaultDBRepositories contains only the GitHub-hosted (GHCR) Trivy
+// vulnerability database repository. Trivy's other published locations
+// (Docker Hub, AWS ECR, Google's mirror) are not used by default so that
+// HelmTrace's database access stays on GitHub-hosted resources; users may
+// override the list through HELMTRACE_TRIVY_DB_REPOSITORIES.
+var defaultDBRepositories = []string{
+	"ghcr.io/aquasecurity/trivy-db:2",
+}
+
 // NewManager returns a Manager with production defaults.
 func NewManager() *Manager {
-	return &Manager{
+	m := &Manager{
 		Run:           defaultRunner,
 		LookPath:      exec.LookPath,
-		Download:      defaultDownload,
 		Prompter:      NewTerminalPrompter(os.Stdin, os.Stderr),
 		Interactive:   IsInteractive(os.Stdin),
 		GOOS:          runtime.GOOS,
@@ -159,6 +205,23 @@ func NewManager() *Manager {
 		Now:           time.Now,
 		ReleaseAPIURL: defaultReleaseAPIURL,
 	}
+	// Environment-based configuration. These are optional and never override
+	// an explicitly assigned field; they keep official sources as defaults.
+	if v := strings.TrimSpace(os.Getenv("HELMTRACE_TRIVY_BINARY_URL")); v != "" {
+		m.ReleaseAPIURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("HELMTRACE_TRIVY_DB_REPOSITORIES")); v != "" {
+		m.DBRepositories = splitRepositoryList(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("HELMTRACE_DOWNLOAD_PROXY")); v != "" {
+		m.ProxyURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("HELMTRACE_DOWNLOAD_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			m.DownloadTimeout = d
+		}
+	}
+	return m
 }
 
 // Prepare resolves Trivy, installs it (only with explicit interactive
@@ -196,9 +259,32 @@ func (m *Manager) Prepare(ctx context.Context) (*Preparation, error) {
 		source = "HelmTrace-managed"
 		p.Checks = append(p.Checks, completedCheck("trivy-install",
 			fmt.Sprintf("installed Trivy %s to %s (official checksum verified)", valueOrUnknown(version), binary)))
+		// A fresh install is already the latest release; record a current
+		// version check without any additional download.
+		p.LatestVersion = version
+		p.UpdateAvailable = false
+		p.VersionCheck = &VersionCheck{
+			InstalledVersion: version,
+			LatestVersion:    version,
+			Status:           "up to date",
+		}
+		p.Checks = append(p.Checks, completedCheck("trivy-version",
+			fmt.Sprintf("TRIVY VERSION CHECK\n\nInstalled version: %s\nLatest version: %s\nStatus: Up to date", valueOrUnknown(version), valueOrUnknown(version))))
 	} else {
 		p.Checks = append(p.Checks, completedCheck("trivy-install",
 			fmt.Sprintf("Trivy %s available (%s: %s)", valueOrUnknown(version), source, binary)))
+		// Check for a newer stable release and optionally update with consent.
+		newBinary, newVersion, uerr := m.checkAndUpdateBinary(ctx, binary, version, p)
+		if uerr != nil {
+			reason := uerr.Error()
+			p.Checks = append(p.Checks, failedCheck("trivy-update", reason))
+			return p, errors.New(reason)
+		}
+		if newBinary != "" && newBinary != binary {
+			binary = newBinary
+			version = newVersion
+			source = "HelmTrace-managed"
+		}
 	}
 	p.BinaryPath = binary
 	p.BinarySource = source
@@ -208,6 +294,81 @@ func (m *Manager) Prepare(ctx context.Context) (*Preparation, error) {
 		return p, err
 	}
 	return p, nil
+}
+
+// checkAndUpdateBinary compares an installed Trivy version with the latest stable
+// GitHub release and, with explicit consent, downloads and installs it. It
+// never updates silently. The existing binary is preserved if any step fails.
+func (m *Manager) checkAndUpdateBinary(ctx context.Context, binary, installedVersion string, p *Preparation) (string, string, error) {
+	rel, err := m.LatestRelease(ctx)
+	if err != nil {
+		p.Warnings = append(p.Warnings, "Trivy version check failed: "+err.Error())
+		return binary, installedVersion, nil
+	}
+	latestVersion := strings.TrimPrefix(rel.TagName, "v")
+
+	archiveName, archiveURL, err := pickArchive(rel, m.goos(), m.goarch())
+	if err != nil {
+		p.Warnings = append(p.Warnings, "Trivy update unavailable: "+err.Error())
+		p.LatestVersion = latestVersion
+		p.VersionCheck = &VersionCheck{
+			InstalledVersion: installedVersion,
+			LatestVersion:    latestVersion,
+			Status:           "unsupported platform",
+		}
+		p.Checks = append(p.Checks, completedCheck("trivy-version",
+			fmt.Sprintf("TRIVY VERSION CHECK\n\nInstalled version: %s\nLatest version: %s\nStatus: Unsupported platform", valueOrUnknown(installedVersion), valueOrUnknown(latestVersion))))
+		return binary, installedVersion, nil
+	}
+
+	updateAvailable := CompareVersions(installedVersion, latestVersion) < 0
+	p.LatestVersion = latestVersion
+	p.UpdateAvailable = updateAvailable
+	p.TrivyDownloadURL = archiveURL
+	statusText := "Up to date"
+	if updateAvailable {
+		statusText = "Update available"
+	}
+	p.VersionCheck = &VersionCheck{
+		InstalledVersion: installedVersion,
+		LatestVersion:    latestVersion,
+		Status:           strings.ToLower(strings.ReplaceAll(statusText, " ", "_")),
+		DownloadURL:      archiveURL,
+	}
+	p.Checks = append(p.Checks, completedCheck("trivy-version",
+		fmt.Sprintf("TRIVY VERSION CHECK\n\nInstalled version: %s\nLatest version: %s\nStatus: %s", valueOrUnknown(installedVersion), valueOrUnknown(latestVersion), statusText)))
+
+	if !updateAvailable {
+		return binary, installedVersion, nil
+	}
+
+	if !m.Interactive {
+		p.Warnings = append(p.Warnings,
+			fmt.Sprintf("Trivy update available (%s -> %s); non-interactive execution continues with the installed version. Download URL: %s", installedVersion, latestVersion, archiveURL))
+		return binary, installedVersion, nil
+	}
+
+	message := fmt.Sprintf("Trivy update available.\nInstalled version: %s\nLatest version: %s\nDownload URL: %s\n\nUpdate Trivy now?", installedVersion, latestVersion, archiveURL)
+	ok, promptErr := m.confirm(message)
+	if promptErr != nil {
+		return binary, installedVersion, promptErr
+	}
+	if !ok {
+		p.Warnings = append(p.Warnings,
+			fmt.Sprintf("Trivy update declined by user; using installed version %s", installedVersion))
+		return binary, installedVersion, nil
+	}
+
+	newBinary, newVersion, err := m.install(ctx)
+	if err != nil {
+		reason := fmt.Sprintf("Trivy update failed: %s (existing binary preserved)", err.Error())
+		// Best-effort mention of the archive that was attempted.
+		_ = archiveName
+		return binary, installedVersion, errors.New(reason)
+	}
+	p.Checks = append(p.Checks, completedCheck("trivy-update",
+		fmt.Sprintf("updated Trivy from %s to %s", installedVersion, newVersion)))
+	return newBinary, newVersion, nil
 }
 
 func (m *Manager) confirm(message string) (bool, error) {
@@ -275,6 +436,73 @@ func (m *Manager) managedBinaryPath() string {
 	return filepath.Join(m.installDir(), binaryName(m.goos()))
 }
 
+// ManagedBinaryPath returns the filesystem location of the HelmTrace-managed
+// Trivy binary. It is exported for diagnostics and PATH integration helpers.
+func (m *Manager) ManagedBinaryPath() string { return m.managedBinaryPath() }
+
+// ManagedBinaryInstalled reports whether a HelmTrace-managed Trivy binary is
+// present at the managed location.
+func (m *Manager) ManagedBinaryInstalled() bool {
+	info, err := os.Stat(m.managedBinaryPath())
+	return err == nil && !info.IsDir()
+}
+
+// ManagedBinaryIsSymlink reports whether the managed Trivy path is a symlink.
+// A symlink is treated as a potential conflict rather than a normal install.
+func (m *Manager) ManagedBinaryIsSymlink() bool {
+	info, err := os.Lstat(m.managedBinaryPath())
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+// TrivyOnPATH resolves a trivy executable through the current PATH.
+func (m *Manager) TrivyOnPATH() (string, bool) {
+	path, err := m.lookPath("trivy")
+	if err != nil {
+		return "", false
+	}
+	return path, true
+}
+
+// ManagedTrivyOnPATH reports whether the trivy executable resolved from PATH
+// is the HelmTrace-managed binary (following symlinks).
+func (m *Manager) ManagedTrivyOnPATH() bool {
+	path, ok := m.TrivyOnPATH()
+	if !ok {
+		return false
+	}
+	managed := m.managedBinaryPath()
+	if sameManagedPath(path, managed) {
+		return true
+	}
+	rp, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	rm, err := filepath.EvalSymlinks(managed)
+	if err != nil {
+		return false
+	}
+	return rp == rm
+}
+
+// ManagedBinaryVersion probes the managed binary without downloading anything.
+func (m *Manager) ManagedBinaryVersion(ctx context.Context) (string, error) {
+	if !m.ManagedBinaryInstalled() || m.ManagedBinaryIsSymlink() {
+		return "", errors.New("managed Trivy binary is not installed")
+	}
+	return m.probe(ctx, m.managedBinaryPath())
+}
+
+func sameManagedPath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	return filepath.Dir(a) == filepath.Dir(b) && filepath.Base(a) == filepath.Base(b)
+}
+
 func binaryName(goos string) string {
 	if goos == "windows" {
 		return "trivy.exe"
@@ -329,18 +557,55 @@ func (m *Manager) probe(ctx context.Context, binary string) (string, error) {
 func (m *Manager) download(ctx context.Context, url string) ([]byte, error) {
 	dl := m.Download
 	if dl == nil {
-		dl = defaultDownload
+		proxyURL := m.ProxyURL
+		timeout := m.DownloadTimeout
+		dl = func(c context.Context, u string) ([]byte, error) {
+			return defaultDownload(c, u, proxyURL, timeout)
+		}
 	}
 	return dl(ctx, url)
 }
 
-func defaultDownload(ctx context.Context, url string) ([]byte, error) {
+func defaultDownload(ctx context.Context, url string, proxyURL ...any) ([]byte, error) {
+	// Backward-compatible wrapper: callers may pass proxy URL and timeout as
+	// optional arguments, but the canonical implementation is below.
+	_ = proxyURL
+	// Delegate to the typed implementation using zero values unless overridden.
+	var p string
+	var t time.Duration
+	if len(proxyURL) > 0 {
+		if v, ok := proxyURL[0].(string); ok {
+			p = v
+		}
+	}
+	if len(proxyURL) > 1 {
+		if v, ok := proxyURL[1].(time.Duration); ok {
+			t = v
+		}
+	}
+	return defaultDownloadImpl(ctx, url, p, t)
+}
+
+func defaultDownloadImpl(ctx context.Context, url string, proxyURL string, timeout time.Duration) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "helmtrace")
-	client := &http.Client{Timeout: 5 * time.Minute}
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	transport := &http.Transport{}
+	if strings.TrimSpace(proxyURL) != "" {
+		if pu, perr := parseProxyURL(proxyURL); perr == nil {
+			transport.Proxy = http.ProxyURL(pu)
+		} else {
+			return nil, perr
+		}
+	} else {
+		transport.Proxy = http.ProxyFromEnvironment
+	}
+	client := &http.Client{Timeout: timeout, Transport: transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -356,12 +621,31 @@ func defaultDownload(ctx context.Context, url string) ([]byte, error) {
 	return data, nil
 }
 
-type releaseInfo struct {
-	TagName string `json:"tag_name"`
-	Assets  []struct {
-		Name               string `json:"name"`
-		BrowserDownloadURL string `json:"browser_download_url"`
-	} `json:"assets"`
+func parseProxyURL(raw string) (*url.URL, error) {
+	return url.Parse(strings.TrimSpace(raw))
+}
+
+// Release is the subset of the GitHub Releases API response that HelmTrace
+// uses for Trivy version management.
+type Release struct {
+	TagName    string         `json:"tag_name"`
+	Draft      bool           `json:"draft"`
+	Prerelease bool           `json:"prerelease"`
+	Assets     []ReleaseAsset `json:"assets"`
+}
+
+// ReleaseAsset is a downloadable file attached to a GitHub release.
+type ReleaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+// VersionCheck summarizes an installed-vs-latest Trivy comparison.
+type VersionCheck struct {
+	InstalledVersion string `json:"installed_version"`
+	LatestVersion    string `json:"latest_version"`
+	Status           string `json:"status"`
+	DownloadURL      string `json:"download_url,omitempty"`
 }
 
 // install downloads, checksum-verifies, and installs Trivy into a user-local
@@ -373,7 +657,7 @@ func (m *Manager) install(ctx context.Context) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("failed to fetch official Trivy release metadata: %w", err)
 	}
-	var release releaseInfo
+	var release Release
 	if err := json.Unmarshal(raw, &release); err != nil {
 		return "", "", fmt.Errorf("failed to parse official Trivy release metadata: %w", err)
 	}
@@ -416,8 +700,32 @@ func (m *Manager) install(ctx context.Context) (string, string, error) {
 		return "", "", fmt.Errorf("failed to create HelmTrace-managed install directory %s: %w", dir, err)
 	}
 	dest := filepath.Join(dir, binaryName(goos))
+
+	// Preserve any existing installation before replacing it, so an interrupted
+	// or failed update can be rolled back to the previous binary.
+	var backup string
+	if info, statErr := os.Stat(dest); statErr == nil && !info.IsDir() {
+		bf, berr := os.CreateTemp(dir, ".trivy-backup-*")
+		if berr == nil {
+			backup = bf.Name()
+			_ = bf.Close()
+			_ = os.Remove(backup)
+			if rerr := os.Rename(dest, backup); rerr != nil {
+				backup = ""
+			}
+		}
+	}
+	restoreBackup := func() {
+		if backup == "" {
+			return
+		}
+		_ = os.Rename(backup, dest)
+		backup = ""
+	}
+
 	tmp, err := os.CreateTemp(dir, ".trivy-install-*")
 	if err != nil {
+		restoreBackup()
 		return "", "", fmt.Errorf("failed to create temporary install file: %w", err)
 	}
 	tmpName := tmp.Name()
@@ -425,26 +733,34 @@ func (m *Manager) install(ctx context.Context) (string, string, error) {
 	if _, err := tmp.Write(binaryData); err != nil {
 		_ = tmp.Close()
 		cleanup()
+		restoreBackup()
 		return "", "", fmt.Errorf("failed to write Trivy binary: %w", err)
 	}
 	if err := tmp.Chmod(0o755); err != nil {
 		_ = tmp.Close()
 		cleanup()
+		restoreBackup()
 		return "", "", fmt.Errorf("failed to make Trivy binary executable: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		cleanup()
+		restoreBackup()
 		return "", "", fmt.Errorf("failed to close Trivy binary: %w", err)
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
 		cleanup()
+		restoreBackup()
 		return "", "", fmt.Errorf("failed to install Trivy binary to %s: %w", dest, err)
 	}
 
 	version, err := m.probe(ctx, dest)
 	if err != nil {
 		_ = os.Remove(dest)
+		restoreBackup()
 		return "", "", fmt.Errorf("installed binary verification failed: %w", err)
+	}
+	if backup != "" {
+		_ = os.Remove(backup)
 	}
 	return dest, version, nil
 }
@@ -456,7 +772,106 @@ func (m *Manager) releaseURL() string {
 	return defaultReleaseAPIURL
 }
 
-func pickArchive(release releaseInfo, goos, goarch string) (name, url string, err error) {
+// LatestRelease fetches and validates the latest stable Trivy release from the
+// configured GitHub Releases endpoint.
+func (m *Manager) LatestRelease(ctx context.Context) (Release, error) {
+	raw, err := m.download(ctx, m.releaseURL())
+	if err != nil {
+		return Release{}, fmt.Errorf("failed to fetch official Trivy release metadata: %w", err)
+	}
+	rel, err := ParseRelease(raw)
+	if err != nil {
+		return Release{}, fmt.Errorf("failed to parse official Trivy release metadata: %w", err)
+	}
+	if !IsStableRelease(rel) {
+		return Release{}, errors.New("official Trivy release metadata is not a stable release")
+	}
+	return rel, nil
+}
+
+// latestRelease is an unexported alias used internally.
+func (m *Manager) latestRelease(ctx context.Context) (Release, error) { return m.LatestRelease(ctx) }
+
+// ParseRelease parses a GitHub Releases API response.
+func ParseRelease(data []byte) (Release, error) {
+	var r Release
+	if err := json.Unmarshal(data, &r); err != nil {
+		return r, fmt.Errorf("failed to parse Trivy release metadata: %w", err)
+	}
+	if strings.TrimSpace(r.TagName) == "" {
+		return r, errors.New("Trivy release metadata did not include a version")
+	}
+	return r, nil
+}
+
+// ParseTrivyRelease is an alias for ParseRelease.
+func ParseTrivyRelease(data []byte) (Release, error) { return ParseRelease(data) }
+
+// IsStableRelease reports whether r is a stable (non-draft, non-prerelease)
+// GitHub release with a parseable semantic version.
+func IsStableRelease(r Release) bool {
+	if r.Draft || r.Prerelease {
+		return false
+	}
+	v, err := semver.NewVersion(strings.TrimPrefix(strings.TrimSpace(r.TagName), "v"))
+	if err != nil {
+		return false
+	}
+	return v.Prerelease() == ""
+}
+
+// IsStableVersion reports whether version has no prerelease component.
+func IsStableVersion(version string) bool {
+	v, err := semver.NewVersion(strings.TrimPrefix(strings.TrimSpace(version), "v"))
+	if err != nil {
+		return false
+	}
+	return v.Prerelease() == ""
+}
+
+// CompareVersions compares two (possibly v-prefixed) semantic versions.
+// It returns -1 if a < b, 0 if equal, and 1 if a > b.
+func CompareVersions(a, b string) int {
+	va, erra := semver.NewVersion(strings.TrimPrefix(strings.TrimSpace(a), "v"))
+	vb, errb := semver.NewVersion(strings.TrimPrefix(strings.TrimSpace(b), "v"))
+	if erra != nil || errb != nil {
+		// Fall back to lexicographic comparison for non-semver inputs.
+		a = strings.TrimPrefix(strings.TrimSpace(a), "v")
+		b = strings.TrimPrefix(strings.TrimSpace(b), "v")
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
+	}
+	if va.LessThan(vb) {
+		return -1
+	}
+	if vb.LessThan(va) {
+		return 1
+	}
+	return 0
+}
+
+// LatestStableRelease selects the highest stable release from a list.
+func LatestStableRelease(releases []Release) (Release, bool) {
+	var best Release
+	found := false
+	for _, r := range releases {
+		if !IsStableRelease(r) {
+			continue
+		}
+		if !found || CompareVersions(strings.TrimPrefix(r.TagName, "v"), strings.TrimPrefix(best.TagName, "v")) > 0 {
+			best = r
+			found = true
+		}
+	}
+	return best, found
+}
+
+func pickArchive(release Release, goos, goarch string) (name, url string, err error) {
 	osToken, ok := osArtifactToken(goos)
 	if !ok {
 		return "", "", fmt.Errorf("unsupported operating system %q for automatic Trivy installation", goos)
@@ -479,7 +894,7 @@ func pickArchive(release releaseInfo, goos, goarch string) (name, url string, er
 	return "", "", fmt.Errorf("no official Trivy release artifact found for %s/%s (expected %s)", goos, goarch, want)
 }
 
-func pickChecksums(release releaseInfo) (name, url string, err error) {
+func pickChecksums(release Release) (name, url string, err error) {
 	want := fmt.Sprintf("trivy_%s_checksums.txt", strings.TrimPrefix(release.TagName, "v"))
 	for _, a := range release.Assets {
 		if a.Name == want {
@@ -643,14 +1058,17 @@ func (m *Manager) prepareDatabase(ctx context.Context, binary string, p *Prepara
 				fmt.Sprintf("using outdated vulnerability database (last updated %s); update declined by user", lastUpdated)))
 			return nil
 		}
-		if err := m.downloadDatabase(ctx, binary); err != nil {
+		repo, attempts, err := m.downloadDatabase(ctx, binary)
+		p.DBRepositoryAttempts = attempts
+		if err != nil {
 			// The user explicitly asked to update the outdated database. A
 			// failed update must not silently continue with stale data and
 			// present the scan as complete.
-			reason := fmt.Sprintf("vulnerability database update failed: %s; the existing database last updated %s was not used", err.Error(), lastUpdated)
+			reason := fmt.Sprintf("vulnerability database update failed: %s; the existing database last updated %s was not used", summarizeDBAttempts(attempts, err), lastUpdated)
 			p.Checks = append(p.Checks, failedCheck("trivy-database", reason))
 			return errors.New(reason)
 		}
+		p.DBRepository = repo
 		if err := m.verifyDatabaseAfterUpdate(ctx, binary, p); err != nil {
 			reason := err.Error()
 			p.Checks = append(p.Checks, failedCheck("trivy-database", reason))
@@ -683,11 +1101,14 @@ func (m *Manager) prepareDatabase(ctx context.Context, binary string, p *Prepara
 				return errors.New(reason)
 			}
 		}
-		if err := m.downloadDatabase(ctx, binary); err != nil {
-			reason := "vulnerability database initialization failed: " + err.Error()
+		repo, attempts, err := m.downloadDatabase(ctx, binary)
+		p.DBRepositoryAttempts = attempts
+		if err != nil {
+			reason := "vulnerability database initialization failed: " + summarizeDBAttempts(attempts, err)
 			p.Checks = append(p.Checks, failedCheck("trivy-database", reason))
 			return errors.New(reason)
 		}
+		p.DBRepository = repo
 		if err := m.verifyDatabaseAfterUpdate(ctx, binary, p); err != nil {
 			reason := err.Error()
 			p.Checks = append(p.Checks, failedCheck("trivy-database", reason))
@@ -732,12 +1153,68 @@ func databaseStatusFromInfo(info trivyVersionInfo, now time.Time) DatabaseStatus
 	return status
 }
 
-func (m *Manager) downloadDatabase(ctx context.Context, binary string) error {
-	_, stderr, err := m.run(ctx, binary, "image", "--download-db-only", "--cache-dir", m.cacheDir())
-	if err != nil {
-		return fmt.Errorf("vulnerability database download failed: %s", failureDetail(err, stderr))
+func (m *Manager) databaseRepositories() []string {
+	var repos []string
+	switch {
+	case len(m.DBRepositories) > 0:
+		repos = append(repos, m.DBRepositories...)
+	case len(m.DatabaseRepositories) > 0:
+		repos = append(repos, m.DatabaseRepositories...)
+	case strings.TrimSpace(m.DBRepository) != "":
+		repos = append(repos, strings.TrimSpace(m.DBRepository))
+		for _, d := range defaultDBRepositories {
+			if d != strings.TrimSpace(m.DBRepository) {
+				repos = append(repos, d)
+			}
+		}
+	default:
+		repos = append(repos, defaultDBRepositories...)
 	}
-	return nil
+	return dedupStrings(repos)
+}
+
+func splitRepositoryList(v string) []string {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func dedupStrings(in []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, v := range in {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func (m *Manager) downloadDatabase(ctx context.Context, binary string) (string, []DatabaseRepositoryAttempt, error) {
+	repos := m.databaseRepositories()
+	var attempts []DatabaseRepositoryAttempt
+	var lastErr error
+	for _, repo := range repos {
+		_, stderr, err := m.run(ctx, binary, "image", "--download-db-only", "--db-repository", repo, "--cache-dir", m.cacheDir())
+		if err == nil {
+			return repo, attempts, nil
+		}
+		detail := failureDetail(err, stderr)
+		attempts = append(attempts, DatabaseRepositoryAttempt{Repository: repo, Error: detail})
+		lastErr = fmt.Errorf("vulnerability database download failed from %s: %s", repo, detail)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("vulnerability database download failed: no repositories configured")
+	}
+	return "", attempts, lastErr
 }
 
 func (m *Manager) verifyDatabaseAfterUpdate(ctx context.Context, binary string, p *Preparation) error {
@@ -750,6 +1227,24 @@ func (m *Manager) verifyDatabaseAfterUpdate(ctx context.Context, binary string, 
 		return fmt.Errorf("vulnerability database verification failed: database reports %s after download", p.Database.State)
 	}
 	return nil
+}
+
+func summarizeDBAttempts(attempts []DatabaseRepositoryAttempt, fallback error) string {
+	if len(attempts) == 0 {
+		if fallback != nil {
+			return sanitize(fallback.Error())
+		}
+		return "unknown error"
+	}
+	var parts []string
+	for _, a := range attempts {
+		err := strings.TrimSpace(a.Error)
+		if err == "" {
+			err = "unknown error"
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", a.Repository, err))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func completedCheck(name, reason string) findings.CheckResult {

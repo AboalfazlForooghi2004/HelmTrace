@@ -101,6 +101,9 @@ func newTestManager(t *testing.T, fake *fakeTrivy, prompter *scriptedPrompter) *
 		Run:         fake.run,
 		LookPath:    func(string) (string, error) { return "", os.ErrNotExist },
 		Prompter:    prompter,
+		Download: func(_ context.Context, url string) ([]byte, error) {
+			return releaseJSON(fake.version), nil
+		},
 	}
 	return m
 }

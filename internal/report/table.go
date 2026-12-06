@@ -14,6 +14,7 @@ type tableColumn struct {
 	header string
 	min    int
 	flex   bool
+	align  string // "left" (default) or "right"
 }
 
 const tableGap = "  "
@@ -150,7 +151,7 @@ func writeTableLine(w io.Writer, columns []tableColumn, cells []string, widths [
 		if i < len(cells) {
 			cell = cells[i]
 		}
-		padded := padRight(cell, widths[i])
+		padded := padCell(cell, widths[i], columns[i].align)
 		if style != nil {
 			padded = style(i, padded, header)
 		}
@@ -232,6 +233,16 @@ func splitRunes(s string, n int) (string, string) {
 
 func padRight(s string, width int) string {
 	if n := width - runeLen(s); n > 0 {
+		return s + strings.Repeat(" ", n)
+	}
+	return s
+}
+
+func padCell(s string, width int, align string) string {
+	if n := width - runeLen(s); n > 0 {
+		if align == "right" {
+			return strings.Repeat(" ", n) + s
+		}
 		return s + strings.Repeat(" ", n)
 	}
 	return s

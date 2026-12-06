@@ -178,11 +178,21 @@ When enabled:
 1. HelmTrace discovers container images from the rendered manifests. If there are none, the image scan is reported as `not_applicable` before any Trivy installation or database operation.
 2. Trivy is resolved from `--trivy-binary` (when provided), `PATH`, or a previous HelmTrace-managed install under the user cache directory (`os.UserCacheDir()/helmtrace/bin`, for example `~/.cache/helmtrace/bin` on Linux).
 3. If Trivy is missing and stdin is an interactive terminal, HelmTrace asks for confirmation before downloading the official release. The prompt covers both installation and initial database initialization. On confirmation it detects OS/architecture, selects the matching official GitHub release artifact, downloads it, verifies the published SHA-256 checksum, extracts the binary into the user-local directory, and verifies the installation. It does not use sudo or modify system packages.
-4. The vulnerability database is inspected through Trivy's supported metadata (`trivy version --format json`, which reports `UpdatedAt`, `NextUpdate`, and `DownloadedAt`). A current database is used without prompting. A missing database prompts before download. An outdated database prompts before update. Downloads use `trivy image --download-db-only` and stay in Trivy's persistent cache (`TRIVY_CACHE_DIR` or `os.UserCacheDir()/trivy`).
+4. The vulnerability database is inspected through Trivy's supported metadata (`trivy version --format json`, which reports `UpdatedAt`, `NextUpdate`, and `DownloadedAt`). A current database is used without prompting. A missing database prompts before download. An outdated database prompts before update. Downloads use `trivy image --download-db-only --db-repository <repo>` and try the GitHub-hosted repository `ghcr.io/aquasecurity/trivy-db:2` by default. Additional repositories can be configured through `HELMTRACE_TRIVY_DB_REPOSITORIES`. Each attempted repository and its error is recorded; repositories that fail are not retried within the same operation. Downloads stay in Trivy's persistent cache (`TRIVY_CACHE_DIR` or `os.UserCacheDir()/trivy`).
 5. If the user declines an outdated-database update, HelmTrace keeps using the existing database when Trivy accepts it, warns that outdated vulnerability data was used, and includes the database's last-updated timestamp in the report. If Trivy cannot use the cached database, the scan is incomplete.
 6. The actual scan runs with `--scanners vuln,misconfig --skip-db-update --skip-java-db-update` so it cannot trigger an unexpected background update after preflight.
 
 Installation, database, and scanning failures report their actual reason. A declined installation or missing database makes the explicitly requested image scan incomplete rather than clean.
+
+### Trivy PATH integration
+
+HelmTrace installs Trivy, when confirmed interactively, into a user-local directory (`os.UserCacheDir()/helmtrace/bin`, for example `~/.cache/helmtrace/bin/trivy` on Linux). It does not add that directory to `PATH` automatically, does not install system-wide, does not use `sudo`, and does not overwrite an existing Trivy installation.
+
+Consequences:
+- `helmtrace doctor` reports whether Trivy is managed by HelmTrace, whether a different Trivy is available through `PATH`, and whether the managed binary is reachable as `trivy`.
+- If the managed binary is not on `PATH`, `trivy` may not be available in a normal shell even though HelmTrace can use it. Run the managed binary directly, for example `~/.cache/helmtrace/bin/trivy --version`, or add its directory to `PATH` manually in your shell startup file.
+- HelmTrace always uses its managed binary when it resolves one, unless `--trivy-binary` points elsewhere. An existing system Trivy is reported but not replaced.
+- `helmtrace doctor` never downloads or updates the vulnerability database.
 
 ### Non-interactive execution
 
@@ -236,6 +246,8 @@ Finding categories are separate from severity and are shared by native analyzers
 - Terminal report with tool version, target/namespace/mode, effective configuration (chart version, values files, override count), severity summary, category counts, an aligned findings table, a full finding-details section, verification methods, stable finding IDs, related finding IDs, TTY-aware color, and terminal-width-aware layout (falls back to 100 columns when not attached to a terminal).
 
 ## Development
+
+Download and installation guide: [docs/installation/download-guide.md](docs/installation/download-guide.md)
 
 ```bash
 go build ./...

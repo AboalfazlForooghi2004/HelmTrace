@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	goruntime "runtime"
 	"runtime/debug"
 	"strings"
@@ -54,6 +55,47 @@ func newDoctorCommand(version string) *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "Trivy: unavailable (%s)\n", trivyBinary)
 			} else {
 				fmt.Fprintf(cmd.OutOrStdout(), "Trivy: available (%s, binary=%s)\n", ver, trivyBinary)
+			}
+
+			// PATH and managed-installation diagnostics. These are read-only:
+			// they never install, update, or download a vulnerability database.
+			mgr := trivy.NewManager()
+			managedPath := mgr.ManagedBinaryPath()
+			managedInstalled := mgr.ManagedBinaryInstalled()
+			managedSymlink := mgr.ManagedBinaryIsSymlink()
+			systemPath, systemInstalled := mgr.TrivyOnPATH()
+			managedOnPATH := systemInstalled && mgr.ManagedTrivyOnPATH()
+
+			fmt.Fprintf(cmd.OutOrStdout(), "Trivy managed binary: %s\n", managedPath)
+			switch {
+			case managedSymlink:
+				fmt.Fprintln(cmd.OutOrStdout(), "Trivy managed binary status: symlink or conflicting path detected; not treated as a normal HelmTrace installation")
+			case managedInstalled:
+				if v, err := mgr.ManagedBinaryVersion(context.Background()); err == nil && strings.TrimSpace(v) != "" {
+					fmt.Fprintf(cmd.OutOrStdout(), "Trivy managed binary status: installed by HelmTrace (version=%s)\n", v)
+				} else {
+					fmt.Fprintln(cmd.OutOrStdout(), "Trivy managed binary status: installed by HelmTrace")
+				}
+			default:
+				fmt.Fprintln(cmd.OutOrStdout(), "Trivy managed binary status: not installed")
+			}
+			if systemInstalled {
+				fmt.Fprintf(cmd.OutOrStdout(), "Trivy on PATH: %s\n", systemPath)
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), "Trivy on PATH: not found")
+			}
+			if managedInstalled && !managedSymlink {
+				if managedOnPATH {
+					fmt.Fprintln(cmd.OutOrStdout(), "Trivy PATH integration: managed binary is available through PATH")
+				} else {
+					fmt.Fprintln(cmd.OutOrStdout(), "Trivy PATH integration: managed binary is installed by HelmTrace but is not available through PATH")
+					fmt.Fprintf(cmd.OutOrStdout(), "  HelmTrace continues to use its managed binary automatically; run %s --version to verify it directly.\n", managedPath)
+					fmt.Fprintf(cmd.OutOrStdout(), "  To enable terminal access without sudo or system-wide installation, add %s to PATH in your shell startup file; HelmTrace does not modify shell configuration automatically.\n", filepath.Dir(managedPath))
+				}
+			} else if systemInstalled && !managedInstalled {
+				fmt.Fprintln(cmd.OutOrStdout(), "Trivy PATH integration: system Trivy is available through PATH; HelmTrace does not overwrite or replace it")
+			} else if managedSymlink {
+				fmt.Fprintln(cmd.OutOrStdout(), "Trivy PATH integration: managed Trivy path is a symlink or conflicts with an existing binary; resolve it manually before enabling PATH access")
 			}
 			cacheDir, cachePresent := adapter.CacheStatus()
 			switch {

@@ -58,9 +58,21 @@ func (a *ImageAnalyzer) Analyze(_ context.Context, input Input) ([]findings.Find
 		}
 		return manifestRefFromFinding(out[i].Resource) < manifestRefFromFinding(out[j].Resource)
 	})
+	unique := map[string]bool{}
+	for _, r := range input.Inventory.Resources {
+		pt, ok := extractPodTemplate(r)
+		if !ok || !pt.IsWorkloadPod {
+			continue
+		}
+		for _, c := range pt.Containers {
+			if img := strings.TrimSpace(c.Image); img != "" {
+				unique[img] = true
+			}
+		}
+	}
 	return out, []findings.CheckResult{{
 		Name: a.Name(), Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic,
-		Reason: fmt.Sprintf("evaluated %d container image references (static reference analysis only; images were not pulled)", checked),
+		Reason: fmt.Sprintf("evaluated %d container image references (static reference analysis only; images were not pulled; %d unique images eligible for scanning)", checked, len(unique)),
 	}}, nil
 }
 

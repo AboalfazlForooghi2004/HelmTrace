@@ -57,6 +57,27 @@ func TestImageAnalyzer_EmptyTagIsMissing(t *testing.T) {
 	}
 }
 
+func TestCollectImagesDeduplicatesAndPreservesReferences(t *testing.T) {
+	inv := &manifest.Inventory{Resources: []manifest.Resource{
+		deployWithPodSpec("dep", "ns", map[string]any{"containers": []any{
+			map[string]any{"name": "a", "image": "busybox:1.36"},
+			map[string]any{"name": "b", "image": "nginx:1.25"},
+			map[string]any{"name": "c", "image": "busybox:1.36"},
+			map[string]any{"name": "d", "image": "app@sha256:abcdef"},
+		}}),
+	}}
+	got := CollectImages(inv)
+	want := []string{"app@sha256:abcdef", "busybox:1.36", "nginx:1.25"}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d unique images, got %v", len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("expected %v, got %v", want, got)
+		}
+	}
+}
+
 func TestImageAnalyzer_NilInventoryFails(t *testing.T) {
 	_, checks, err := NewImageAnalyzer().Analyze(context.Background(), Input{})
 	if err != nil {

@@ -358,6 +358,149 @@ func TestRenderNetworkPolicyRecommendationDoesNotImplyFlowEnforcementEvidence(t 
 	}
 }
 
+func TestRenderTrivyImageTable(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{ChartPath: "./chart", Mode: "scan"},
+		GeneratedAt: time.Now(),
+		Findings: []findings.Finding{
+			{RuleID: "TRIVY-CVE-1", Severity: findings.SeverityLow, Resource: findings.ResourceRef{Kind: "ContainerImage", Name: "busybox:1.36"}},
+		},
+		Checks: []findings.CheckResult{
+			{Name: "trivy-image:busybox:1.36", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: "scanned image busybox:1.36; findings=1"},
+			{Name: "trivy-image:nginx:1.25", Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic, Reason: "scan failed", Error: "java db"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"IMAGE VULNERABILITY SCAN",
+		"IMAGE",
+		"CRITICAL",
+		"TOTAL",
+		"busybox:1.36",
+		"nginx:1.25",
+		"Scan status: Completed",
+		"Security result: Findings detected",
+		"Scan status: Failed",
+		"Security result: Scan failed",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %q", want, out)
+		}
+	}
+}
+
+func TestRenderTrivyImageTableZeroFindings(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{ChartPath: "./chart", Mode: "scan"},
+		GeneratedAt: time.Now(),
+		Checks: []findings.CheckResult{
+			{Name: "trivy-image:clean:1.0", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: "scanned image clean:1.0; findings=0"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"clean:1.0",
+		"Scan status: Completed",
+		"Security result: No findings detected",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %q", want, out)
+		}
+	}
+	if strings.Contains(out, "secure") {
+		t.Fatalf("must not claim secure: %q", out)
+	}
+}
+
+func TestRenderTrivyImageTableLargeNumbers(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{})
+	var buf bytes.Buffer
+	findingsList := make([]findings.Finding, 0, 5000)
+	for i := 0; i < 5000; i++ {
+		findingsList = append(findingsList, findings.Finding{RuleID: "TRIVY-CVE", Severity: findings.SeverityCritical, Resource: findings.ResourceRef{Kind: "ContainerImage", Name: "big:1"}})
+	}
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{ChartPath: "./chart", Mode: "scan"},
+		GeneratedAt: time.Now(),
+		Findings:    findingsList,
+		Checks: []findings.CheckResult{
+			{Name: "trivy-image:big:1", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: "scanned image big:1; findings=1234567"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "big:1") || !strings.Contains(out, "5,000") {
+		t.Fatalf("missing formatted counts in %q", out)
+	}
+}
+
+func TestRenderTrivyImageTableFailedScan(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{ChartPath: "./chart", Mode: "scan"},
+		GeneratedAt: time.Now(),
+		Checks: []findings.CheckResult{
+			{Name: "trivy-image:bad:1", Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic, Reason: "scan failed", Error: "java db"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"bad:1",
+		"Scan status: Failed",
+		"Security result: Scan failed",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %q", want, out)
+		}
+	}
+}
+
+func TestRenderTrivyImageTablePartialResults(t *testing.T) {
+	r := NewTerminalReporter(TerminalOptions{})
+	var buf bytes.Buffer
+	err := r.Render(&buf, findings.AnalysisResult{
+		Target:      findings.AnalysisTarget{ChartPath: "./chart", Mode: "scan"},
+		GeneratedAt: time.Now(),
+		Findings: []findings.Finding{
+			{RuleID: "TRIVY-CVE-1", Severity: findings.SeverityHigh, Resource: findings.ResourceRef{Kind: "ContainerImage", Name: "ok:1"}},
+		},
+		Checks: []findings.CheckResult{
+			{Name: "trivy-image:ok:1", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic, Reason: "scanned image ok:1; findings=1"},
+			{Name: "trivy-image:bad:1", Status: findings.CheckFailed, VerificationMethod: findings.VerificationStatic, Reason: "scan failed", Error: "java db"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"ok:1",
+		"bad:1",
+		"ok:1: Scan status: Completed",
+		"bad:1: Scan status: Failed",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %q", want, out)
+		}
+	}
+}
+
 func TestRenderCompactIncludesCheckErrors(t *testing.T) {
 	r := NewTerminalReporter(TerminalOptions{Compact: true})
 	var buf bytes.Buffer

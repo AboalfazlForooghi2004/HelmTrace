@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/helmtrace/helmtrace/internal/findings"
 )
@@ -31,6 +35,20 @@ type Adapter struct {
 	Binary   string
 	CacheDir string
 	Run      CommandRunner
+
+	// Registry fallback configuration.
+	RegistryMappings    map[string]string
+	RegistryConfig      RegistryConfig
+	Registries          []string
+	LocalImageAvailable func(runtime, image string) bool
+	Progress            io.Writer
+	Timeout             time.Duration
+
+	// RegistryMirrors optionally overrides Trivy's native registry mirror
+	// configuration. The default configures ArvanCloud and Liara as Docker Hub
+	// mirrors. TrivyConfigPath may point at an existing trivy.yaml instead.
+	RegistryMirrors map[string][]string
+	TrivyConfigPath string
 }
 
 func NewAdapter(binary string) *Adapter {
@@ -57,6 +75,8 @@ func (a *Adapter) Available(ctx context.Context) (bool, string, error) {
 }
 
 // ScanImage scans a container image and normalizes vulnerabilities/misconfig findings.
+// It performs automatic registry fallback using explicit mappings and reports
+// per-source progress to a.Progress (or stderr).
 func (a *Adapter) ScanImage(ctx context.Context, image string) ([]findings.Finding, findings.CheckResult) {
 	check := findings.CheckResult{Name: "trivy-image:" + image, VerificationMethod: findings.VerificationStatic}
 	if strings.TrimSpace(image) == "" {
@@ -64,28 +84,277 @@ func (a *Adapter) ScanImage(ctx context.Context, image string) ([]findings.Findi
 		check.Reason = "image reference is empty"
 		return nil, check
 	}
-	args := []string{"image", "--quiet", "--format", "json", "--scanners", "vuln,misconfig", "--skip-db-update", "--skip-java-db-update"}
+
+	pw := a.progressWriter()
+	fmt.Fprintf(pw, "IMAGE: %s\n\n", image)
+
+	// Remote-only mode: Trivy is invoked with --image-src remote, so image
+	// manifests, metadata, and layers are retrieved directly from the registry
+	// over HTTPS. No local Docker/containerd/Podman image store is used,
+	// inspected, or required.
+	fmt.Fprintf(pw, "- Image source: remote registry only (--image-src remote)\n")
+
+	original, perr := ParseImageReference(image)
+	if perr != nil {
+		check.Status = findings.CheckFailed
+		check.Reason = "invalid image reference: " + perr.Error()
+		return nil, check
+	}
+
+	// Build remote attempts: original first, then explicit mapped fallbacks.
+	type remoteAttempt struct {
+		label string
+		host  string
+		image string
+	}
+	var attempts []remoteAttempt
+	// Original / primary.
+	attempts = append(attempts, remoteAttempt{
+		label: registryDisplayName(original.Registry),
+		host:  original.Registry,
+		image: image,
+	})
+	for _, c := range resolveMappingCandidates(original, a.allRegistryMappings(), a.RegistryConfig.ImageMappings, a.userConfiguredRegistries()) {
+		cr, err := ParseImageReference(c.Image)
+		if err != nil {
+			continue
+		}
+		attempts = append(attempts, remoteAttempt{
+			label: c.Source,
+			host:  cr.Registry,
+			image: c.Image,
+		})
+	}
+	// Dedup by image.
+	dedup := []remoteAttempt{}
+	seenImg := map[string]bool{}
+	for _, at := range attempts {
+		if seenImg[at.image] {
+			continue
+		}
+		seenImg[at.image] = true
+		dedup = append(dedup, at)
+	}
+	attempts = dedup
+
+	// Status tracking for standard registries and user-configured.
+	statusByHost := map[string]string{}
+	for _, h := range standardRegistries {
+		statusByHost[h] = "Skipped — no verified mapping"
+	}
+	userStatus := "Skipped — no verified mapping"
+	userAttempted := false
+
+	var lastErr error
+	var lastStderr []byte
+	var succeeded bool
+	var usedSource string
+	var resolvedDigest string
+	var findingsOut []findings.Finding
+
+	for _, at := range attempts {
+		// Digest equivalence check.
+		candRef, err := ParseImageReference(at.image)
+		if err != nil {
+			statusByHost[at.host] = "Failed — invalid reference"
+			if !isStandardRegistry(at.host) {
+				userStatus = "Failed — invalid reference"
+				userAttempted = true
+			}
+			lastErr = err
+			continue
+		}
+		// Carry the original digest when the candidate omits it.
+		if candRef.Digest == "" && original.Digest != "" {
+			candRef.Digest = original.Digest
+		}
+		if !DigestEquivalent(original, candRef) {
+			msg := "Skipped — digest mismatch"
+			if statusByHost[at.host] != "" {
+				statusByHost[at.host] = msg
+			}
+			if !isStandardRegistry(at.host) {
+				userStatus = msg
+				userAttempted = true
+			}
+			continue
+		}
+		// Ensure digest carried in the scanned reference.
+		scanRef := at.image
+		if original.Digest != "" && !strings.Contains(at.image, "@") {
+			scanRef = at.image + "@" + original.Digest
+		}
+
+		fs, c, kind := a.scanImageRef(ctx, image, scanRef)
+		_ = kind
+		if c.Status == findings.CheckCompleted {
+			succeeded = true
+			usedSource = at.label
+			resolvedDigest = candRef.Digest
+			findingsOut = fs
+			statusByHost[at.host] = "Success"
+			if !isStandardRegistry(at.host) {
+				userStatus = "Success"
+				userAttempted = true
+			}
+			break
+		}
+		// Failed.
+		reason := c.Reason
+		if reason == "" {
+			reason = sanitize(string(lastStderr))
+		}
+		// Progress-friendly failure reason.
+		failReason := progressFailureReason(c, lastStderr)
+		line := "Failed — " + failReason
+		if _, ok := statusByHost[at.host]; ok {
+			statusByHost[at.host] = line
+		} else {
+			statusByHost[at.host] = line
+		}
+		if !isStandardRegistry(at.host) {
+			userStatus = line
+			userAttempted = true
+		}
+		lastErr = errors.New(c.Reason)
+		if c.Error != "" {
+			lastErr = errors.New(c.Reason + ": " + c.Error)
+		}
+		lastStderr = []byte(c.Error)
+		_ = reason
+	}
+
+	// Print standard registry lines in fixed order.
+	for _, h := range standardRegistries {
+		name := standardRegistryNames[h]
+		st := statusByHost[h]
+		if st == "" {
+			st = "Skipped — no verified mapping"
+		}
+		// If a registry was the primary host and not attempted? it has status.
+		fmt.Fprintf(pw, "- %s: %s\n", name, st)
+	}
+	// User-configured registries line.
+	if len(a.userConfiguredRegistries()) > 0 || userAttempted {
+		if !userAttempted {
+			userStatus = "Skipped — no verified mapping"
+		}
+		fmt.Fprintf(pw, "- User-configured registries: %s\n", userStatus)
+	}
+
+	if succeeded {
+		check.Status = findings.CheckCompleted
+		check.Reason = fmt.Sprintf("scanned image %s via %s; resolved_digest=%s; findings=%d", image, usedSource, resolvedDigest, len(findingsOut))
+		return findingsOut, check
+	}
+
+	// Determine final status.
+	finalStatus := findings.CheckFailed
+	if lastErr == nil {
+		// no attempts?
+	}
+	// If trivy binary missing, classify as skipped.
+	if lastStderr != nil {
+		if classifyTrivyError(errors.New("x"), lastStderr) == findings.CheckSkipped {
+			finalStatus = findings.CheckSkipped
+		}
+	}
+	// Also handle unavailable via kind: if all attempts skipped due to missing binary.
+	check.Status = finalStatus
+	if lastErr != nil && strings.Contains(strings.ToLower(lastErr.Error()), "executable file not found") {
+		check.Status = findings.CheckSkipped
+	}
+	check.Reason = "No verified accessible image source was available."
+	if lastErr != nil {
+		check.Error = sanitize(lastErr.Error())
+	}
+	return nil, check
+}
+
+func (a *Adapter) scanImageRef(ctx context.Context, originalImage, scanRef string) ([]findings.Finding, findings.CheckResult, RegistryErrorKind) {
+	check := findings.CheckResult{Name: "trivy-image:" + originalImage, VerificationMethod: findings.VerificationStatic}
+	args := []string{"image", "--quiet", "--format", "json", "--scanners", "vuln,misconfig", "--image-src", "remote", "--skip-db-update", "--skip-java-db-update"}
 	if strings.TrimSpace(a.CacheDir) != "" {
 		args = append(args, "--cache-dir", a.CacheDir)
 	}
-	args = append(args, image)
+	// Isolated image-layer cleanup: Trivy stores remote image layers under the
+	// cache directory's fanal subtree. Remove that subtree after scanning so
+	// extracted image contents are never silently retained. The vulnerability
+	// database and other cache contents are preserved.
+	if strings.TrimSpace(a.CacheDir) != "" {
+		defer func() { _ = os.RemoveAll(filepath.Join(a.CacheDir, "fanal")) }()
+	}
+	// Use Trivy's native registry mirror support. Docker Hub mirrors are tried
+	// before the source registry, while the original image reference is kept.
+	if configPath, cleanup, err := a.writeTrivyMirrorConfig(); err == nil {
+		args = append(args, "--config", configPath)
+		defer cleanup()
+	}
+	args = append(args, scanRef)
 	stdout, stderr, err := a.run(ctx, args...)
 	if err != nil {
 		check.Status = classifyTrivyError(err, stderr)
 		check.Reason = trivyReason(check.Status, stderr)
 		check.Error = sanitize(string(stderr))
-		return nil, check
+		return nil, check, ClassifyRegistryError(err, stderr)
 	}
-	findingsOut, parseErr := parseTrivyReport(stdout, image)
+	findingsOut, parseErr := parseTrivyReport(stdout, originalImage)
 	if parseErr != nil {
 		check.Status = findings.CheckFailed
 		check.Reason = "failed to parse trivy JSON output"
 		check.Error = sanitize(parseErr.Error())
-		return nil, check
+		return nil, check, ErrRegistryUnknown
 	}
 	check.Status = findings.CheckCompleted
-	check.Reason = fmt.Sprintf("scanned image %s; findings=%d", image, len(findingsOut))
-	return findingsOut, check
+	check.Reason = fmt.Sprintf("scanned image %s; findings=%d", originalImage, len(findingsOut))
+	return findingsOut, check, ""
+}
+
+func progressFailureReason(c findings.CheckResult, stderr []byte) string {
+	msg := strings.ToLower(string(stderr))
+	if c.Error != "" {
+		msg = strings.ToLower(c.Error)
+	}
+	if msg == "" {
+		msg = strings.ToLower(c.Reason)
+	}
+	if strings.Contains(msg, "403") {
+		return "HTTP 403"
+	}
+	if strings.Contains(msg, "404") {
+		return "HTTP 404"
+	}
+	if strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline") {
+		return "timeout"
+	}
+	if strings.Contains(msg, "no such host") || strings.Contains(msg, "dns") {
+		return "DNS failure"
+	}
+	if strings.Contains(msg, "certificate") || strings.Contains(msg, "tls") || strings.Contains(msg, "x509") {
+		return "TLS/certificate failure"
+	}
+	if strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized") || strings.Contains(msg, "authentication") {
+		return "authentication failure"
+	}
+	if strings.Contains(msg, "429") || strings.Contains(msg, "rate limit") {
+		return "rate limited"
+	}
+	if strings.Contains(msg, "platform") || strings.Contains(msg, "architecture") {
+		return "unsupported platform"
+	}
+	if strings.Contains(msg, "digest") {
+		return "manifest or digest mismatch"
+	}
+	if strings.TrimSpace(c.Reason) != "" {
+		// Try to extract HTTP status.
+		if strings.Contains(c.Reason, "HTTP ") {
+			return strings.TrimSpace(c.Reason)
+		}
+	}
+	if c.Error != "" {
+		return sanitize(c.Error)
+	}
+	return "failed"
 }
 
 func (a *Adapter) run(ctx context.Context, args ...string) ([]byte, []byte, error) {
@@ -226,6 +495,48 @@ func fixedRec(fixed string) string {
 		return ""
 	}
 	return "Upgrade to fixed version: " + fixed
+}
+
+// writeTrivyMirrorConfig creates a temporary Trivy configuration file enabling
+// native registry mirrors. The caller must invoke the returned cleanup function
+// after Trivy has finished.
+func (a *Adapter) writeTrivyMirrorConfig() (string, func(), error) {
+	if path := strings.TrimSpace(a.TrivyConfigPath); path != "" {
+		return path, func() {}, nil
+	}
+	mirrors := a.RegistryMirrors
+	if mirrors == nil {
+		mirrors = map[string][]string{
+			"index.docker.io": {"docker.arvancloud.ir", "docker-mirror.liara.ir"},
+		}
+	}
+	var hosts []string
+	for host := range mirrors {
+		hosts = append(hosts, host)
+	}
+	sort.Strings(hosts)
+	var b strings.Builder
+	b.WriteString("registry:\n  mirrors:\n")
+	for _, host := range hosts {
+		b.WriteString("    " + host + ":\n")
+		for _, mirror := range mirrors[host] {
+			b.WriteString("      - " + strings.TrimSpace(mirror) + "\n")
+		}
+	}
+	f, err := os.CreateTemp("", "helmtrace-trivy-*.yaml")
+	if err != nil {
+		return "", func() {}, err
+	}
+	if _, err := f.WriteString(b.String()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return "", func() {}, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(f.Name())
+		return "", func() {}, err
+	}
+	return f.Name(), func() { _ = os.Remove(f.Name()) }, nil
 }
 
 // CacheStatus reports whether a local Trivy database cache appears present.

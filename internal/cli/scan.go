@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/helmtrace/helmtrace/internal/analyzer"
@@ -85,6 +86,11 @@ func newScanCommand(opts Options) *cobra.Command {
 					} else {
 						adapter := trivy.NewAdapter(prep.BinaryPath)
 						adapter.CacheDir = prep.CacheDir
+						if verbose {
+							adapter.Progress = cmd.ErrOrStderr()
+						} else {
+							adapter.Progress = io.Discard
+						}
 						for _, img := range images {
 							fs, check := adapter.ScanImage(cmd.Context(), img)
 							result.Checks = append(result.Checks, check)

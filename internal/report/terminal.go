@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/helmtrace/helmtrace/internal/findings"
 	"golang.org/x/term"
@@ -55,7 +56,7 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 	}
 	fmt.Fprintf(w, "Verification: %s\n", verificationSummary(result))
 	fmt.Fprintf(w, "Runtime evidence: %s\n", runtimeEvidenceSummary(result))
-	fmt.Fprintf(w, "Generated: %s\n", result.GeneratedAt.Format("2006-01-02T15:04:05Z07:00"))
+	fmt.Fprintf(w, "Generated: %s\n", formatLocalTimestamp(result.GeneratedAt))
 
 	writeSeveritySummary(w, result, color)
 	writeCategorySummary(w, result)
@@ -72,7 +73,9 @@ func (r *TerminalReporter) renderFull(w io.Writer, result findings.AnalysisResul
 	}
 
 	writeCheckStatus(w, result, r.opts.Verbose)
-	writeResult(w, result)
+	writeTrivyImageTable(w, result, color)
+	writeResult(w, result, color)
+	writeCheckExplanations(w, result, color, r.opts.Verbose)
 	return nil
 }
 
@@ -224,19 +227,19 @@ func writeCheckStatus(w io.Writer, result findings.AnalysisResult, verbose bool)
 		writeCheckStatusDetails(w, result)
 		return
 	}
-	if items := summarizeChecks(result.Checks, findings.CheckSkipped); len(items) > 0 {
+	if items := summarizeChecks(result.Checks, findings.CheckSkipped, verbose); len(items) > 0 {
 		fmt.Fprintln(w, "\nSkipped:")
 		for _, item := range items {
 			fmt.Fprintf(w, "  • %s — %s\n", checkSummaryText(item), item.reason)
 		}
 	}
-	if items := summarizeChecks(result.Checks, findings.CheckFailed); len(items) > 0 {
+	if items := summarizeChecks(result.Checks, findings.CheckFailed, verbose); len(items) > 0 {
 		fmt.Fprintln(w, "\nFailed:")
 		for _, item := range items {
 			fmt.Fprintf(w, "  • %s — %s\n", checkSummaryText(item), item.reason)
 		}
 	}
-	if items := summarizeChecks(result.Checks, findings.CheckNotApplicable); len(items) > 0 {
+	if items := summarizeChecks(result.Checks, findings.CheckNotApplicable, verbose); len(items) > 0 {
 		fmt.Fprintln(w, "\nNot applicable:")
 		for _, item := range items {
 			fmt.Fprintf(w, "  • %s — %s\n", checkSummaryText(item), item.reason)
@@ -279,7 +282,7 @@ func writeCheckStatusDetails(w io.Writer, result findings.AnalysisResult) {
 // reason. Checks with different reasons are never collapsed together, so the
 // distinct causes (not requested, not supplied, unavailable, unsafe, unsupported
 // field) stay individually readable.
-func summarizeChecks(checks []findings.CheckResult, status findings.CheckStatus) []checkSummaryItem {
+func summarizeChecks(checks []findings.CheckResult, status findings.CheckStatus, verbose bool) []checkSummaryItem {
 	var out []checkSummaryItem
 	index := map[string]int{}
 	for _, c := range sortChecks(checks) {
@@ -294,7 +297,7 @@ func summarizeChecks(checks []findings.CheckResult, status findings.CheckStatus)
 		if reason == "" {
 			reason = string(status)
 		}
-		if status == findings.CheckFailed && c.Error != "" {
+		if status == findings.CheckFailed && c.Error != "" && verbose {
 			reason += " (" + sanitize(c.Error) + ")"
 		}
 		key := label + "\x00" + reason
@@ -410,14 +413,251 @@ func humanizeCheckName(name string) string {
 	return strings.Join(words, " ")
 }
 
-func writeResult(w io.Writer, result findings.AnalysisResult) {
-	if result.HasIncompleteOrFailedChecks() {
-		fmt.Fprintln(w, "\nResult: INCOMPLETE - required checks were skipped/failed or a selected check failed; this is not a clean result.")
-	} else if len(result.Findings) > 0 {
-		fmt.Fprintln(w, "\nResult: COMPLETED WITH FINDINGS")
-	} else {
-		fmt.Fprintln(w, "\nResult: COMPLETED - no findings in completed checks")
+// writeTrivyImageTable renders a compact Markdown table summarizing per-image
+// Trivy scan results, followed by per-image scan execution status and security
+// outcome. It is emitted whenever at least one trivy-image check exists, so
+// images that were discovered and scanned (or failed/skipped) are never
+// silently omitted from the report.
+func writeTrivyImageTable(w io.Writer, result findings.AnalysisResult, color bool) {
+	var checks []findings.CheckResult
+	for _, c := range result.Checks {
+		if strings.HasPrefix(c.Name, "trivy-image:") {
+			checks = append(checks, c)
+		}
 	}
+	if len(checks) == 0 {
+		return
+	}
+	sort.Slice(checks, func(i, j int) bool { return checks[i].Name < checks[j].Name })
+
+	counts := map[string][5]int{}
+	for _, f := range result.Findings {
+		if f.Resource.Kind != "ContainerImage" {
+			continue
+		}
+		img := f.Resource.Name
+		if img == "" {
+			continue
+		}
+		c := counts[img]
+		switch f.Severity {
+		case findings.SeverityCritical:
+			c[0]++
+		case findings.SeverityHigh:
+			c[1]++
+		case findings.SeverityMedium:
+			c[2]++
+		case findings.SeverityLow:
+			c[3]++
+		default:
+			c[4]++
+		}
+		counts[img] = c
+	}
+
+	fmt.Fprintln(w, "\nIMAGE VULNERABILITY SCAN")
+	fmt.Fprintln(w)
+
+	columns := []tableColumn{
+		{header: "Image", min: len("Image"), flex: true, align: "left"},
+		{header: "Critical", min: len("Critical"), flex: false, align: "right"},
+		{header: "High", min: len("High"), flex: false, align: "right"},
+		{header: "Medium", min: len("Medium"), flex: false, align: "right"},
+		{header: "Low", min: len("Low"), flex: false, align: "right"},
+		{header: "Unknown", min: len("Unknown"), flex: false, align: "right"},
+		{header: "Total", min: len("Total"), flex: false, align: "right"},
+	}
+	rows := make([][]string, 0, len(checks))
+	for _, c := range checks {
+		img := strings.TrimPrefix(c.Name, "trivy-image:")
+		cnt := counts[img]
+		total := cnt[0] + cnt[1] + cnt[2] + cnt[3] + cnt[4]
+		if c.Status != findings.CheckCompleted {
+			rows = append(rows, []string{
+				img,
+				"N/A", "N/A", "N/A", "N/A", "N/A", "N/A",
+			})
+			continue
+		}
+		rows = append(rows, []string{
+			img,
+			formatNumber(cnt[0]),
+			formatNumber(cnt[1]),
+			formatNumber(cnt[2]),
+			formatNumber(cnt[3]),
+			formatNumber(cnt[4]),
+			formatNumber(total),
+		})
+	}
+	style := func(col int, text string, header bool) string {
+		if !color {
+			return text
+		}
+		if header {
+			trimmed := strings.TrimRight(text, " ")
+			return paint(trimmed, ansiBold, true) + strings.Repeat(" ", len(text)-len(trimmed))
+		}
+		switch col {
+		case 1:
+			return paint(text, ansiBoldRed, true)
+		case 2:
+			return paint(text, ansiRed, true)
+		case 3:
+			return paint(text, ansiYellow, true)
+		case 4:
+			return paint(text, ansiCyan, true)
+		}
+		return text
+	}
+	width := wrapWidthFor(w)
+	renderTable(w, columns, rows, width, style)
+
+	single := len(checks) == 1
+	for _, c := range checks {
+		img := strings.TrimPrefix(c.Name, "trivy-image:")
+		scanStatus := trivyImageScanStatusLabel(c)
+		securityResult := trivyImageSecurityResult(c, counts[img])
+		if single {
+			fmt.Fprintf(w, "\nScan status: %s\n", scanStatus)
+			fmt.Fprintf(w, "Security result: %s\n", securityResult)
+		} else {
+			fmt.Fprintf(w, "\n%s: Scan status: %s\n", img, scanStatus)
+			fmt.Fprintf(w, "%s: Security result: %s\n", img, securityResult)
+		}
+		if c.Status != findings.CheckCompleted {
+			if single {
+				fmt.Fprintf(w, "Reason: Unable to retrieve the image from available registries.\n")
+			} else {
+				fmt.Fprintf(w, "%s: Reason: Unable to retrieve the image from available registries.\n", img)
+			}
+			if single {
+				fmt.Fprintln(w, "Vulnerability results: N/A")
+			} else {
+				fmt.Fprintf(w, "%s: Vulnerability results: N/A\n", img)
+			}
+		}
+	}
+}
+
+func trivyImageScanStatusLabel(c findings.CheckResult) string {
+	switch c.Status {
+	case findings.CheckCompleted:
+		if strings.Contains(strings.ToLower(c.Reason), "partial") {
+			return "Partial"
+		}
+		return "Completed"
+	case findings.CheckFailed:
+		return "Failed"
+	case findings.CheckSkipped:
+		return "Skipped"
+	case findings.CheckNotApplicable:
+		return "Not applicable"
+	default:
+		if c.Status == "" {
+			return "Unknown"
+		}
+		return strings.ToUpper(string(c.Status)[:1]) + string(c.Status)[1:]
+	}
+}
+
+func trivyImageSecurityResult(c findings.CheckResult, cnt [5]int) string {
+	total := cnt[0] + cnt[1] + cnt[2] + cnt[3] + cnt[4]
+	switch c.Status {
+	case findings.CheckCompleted:
+		if total > 0 {
+			return "Findings detected"
+		}
+		return "No findings detected"
+	case findings.CheckFailed:
+		return "Scan failed"
+	case findings.CheckSkipped:
+		return "Skipped"
+	case findings.CheckNotApplicable:
+		return "Not applicable"
+	default:
+		return "Unknown"
+	}
+}
+
+func formatNumber(n int) string {
+	if n < 0 {
+		return "-" + formatNumber(-n)
+	}
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	var b strings.Builder
+	first := len(s) % 3
+	if first == 0 {
+		first = 3
+	}
+	b.WriteString(s[:first])
+	for i := first; i < len(s); i += 3 {
+		b.WriteByte(',')
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func writeResult(w io.Writer, result findings.AnalysisResult, color bool) {
+	if result.HasIncompleteOrFailedChecks() {
+		line := "\nResult: INCOMPLETE - required checks were skipped/failed or a selected check failed; this is not a clean result."
+		fmt.Fprintln(w, paint(line, ansiYellow, color))
+	} else if len(result.Findings) > 0 {
+		fmt.Fprintln(w, paint("\nResult: COMPLETED WITH FINDINGS", ansiYellow, color))
+	} else {
+		fmt.Fprintln(w, paint("\nResult: COMPLETED - no findings in completed checks", ansiGreen, color))
+	}
+}
+
+const ansiGreen = "\033[32m"
+
+func writeCheckExplanations(w io.Writer, result findings.AnalysisResult, color bool, verbose bool) {
+	var failedItems []findings.CheckResult
+	for _, c := range sortChecks(result.Checks) {
+		if c.Status == findings.CheckFailed {
+			failedItems = append(failedItems, c)
+		}
+	}
+	if len(failedItems) == 0 && len(summarizeChecks(result.Checks, findings.CheckSkipped, verbose)) == 0 {
+		return
+	}
+	fmt.Fprintln(w)
+	heading := "CHECK EXPLANATIONS"
+	if result.HasIncompleteOrFailedChecks() {
+		heading = "WHY IS THIS RESULT INCOMPLETE?"
+	}
+	fmt.Fprintln(w, paint(heading, ansiBold, color))
+	fmt.Fprintln(w)
+	for _, c := range failedItems {
+		reason := sanitize(c.Reason)
+		if !verbose && strings.HasPrefix(c.Name, "trivy") {
+			reason = "Unable to retrieve the image from available registries."
+		}
+		fmt.Fprintf(w, "%s (%s)\n", c.Name, c.Status)
+		if reason != "" {
+			fmt.Fprintf(w, "  What happened: %s\n", reason)
+		}
+		if c.Error != "" && verbose {
+			fmt.Fprintf(w, "  Error: %s\n", sanitize(c.Error))
+		}
+		if strings.HasPrefix(c.Name, "trivy") {
+			fmt.Fprintln(w, "  This does not mean vulnerable images were detected; image vulnerability status could not be verified.")
+		}
+		fmt.Fprintln(w, "  Impact: required security assurance could not be established.")
+	}
+	if groups := summarizeChecks(result.Checks, findings.CheckSkipped, verbose); len(groups) > 0 {
+		fmt.Fprintln(w, "\nSkipped checks (summarized):")
+		for _, g := range groups {
+			fmt.Fprintf(w, "  • %s — %s\n", checkSummaryText(g), g.reason)
+		}
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, paint("RECOMMENDED ACTION", ansiBold, color))
+	fmt.Fprintln(w, "Review the failed or skipped checks and their errors above.")
+	fmt.Fprintln(w, "Resolve connectivity, permissions, or configuration issues, then rerun the scan.")
+	fmt.Fprintln(w, "Use --verbose for additional diagnostic details.")
 }
 
 const (
@@ -432,6 +672,12 @@ const (
 
 func (r *TerminalReporter) useColor(w io.Writer) bool {
 	if r.opts.NoColor {
+		return false
+	}
+	if v := os.Getenv("NO_COLOR"); v != "" {
+		return false
+	}
+	if os.Getenv("TERM") == "dumb" {
 		return false
 	}
 	f, ok := w.(*os.File)
@@ -768,6 +1014,25 @@ func valueOrDefault(v, def string) string {
 		return def
 	}
 	return v
+}
+
+// formatLocalTimestamp renders a time in the system's local timezone using a
+// readable layout with a dynamically computed UTC offset. Internal timestamps
+// remain UTC; only this presentation is localized.
+func formatLocalTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return "unknown"
+	}
+	local := t.Local()
+	_, offsetSec := local.Zone()
+	sign := "+"
+	if offsetSec < 0 {
+		sign = "-"
+		offsetSec = -offsetSec
+	}
+	hours := offsetSec / 3600
+	minutes := (offsetSec % 3600) / 60
+	return fmt.Sprintf("%s (UTC%s%02d:%02d)", local.Format("2006-01-02 15:04:05"), sign, hours, minutes)
 }
 
 var (
