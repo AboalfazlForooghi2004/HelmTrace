@@ -178,6 +178,10 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 		}
 		bySample := listenerSamples[key]
 		latest := latestListenerObservation(bySample)
+		pidText := "unknown"
+		if latest.PID > 0 {
+			pidText = strconv.Itoa(latest.PID)
+		}
 		pod := listenerPod[key]
 		sampleIDs := sortedSampleIDs(bySample)
 		svcRefs := serviceTargetsForPort(pod, latest.Container, latest.Protocol, latest.Port, input)
@@ -187,9 +191,9 @@ func (a *RuntimePortAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 			networkScope = "pod"
 		}
 		evidence := fmt.Sprintf(
-			"pod=%s/%s podUID=%s container=%s namespace=%s workload=%s observedListener=%s:%d/%s process=%s pid=%d socketInode=%s state=%s sample=%s samples=[%s] observedAt=%s collectionMethod=%s collector=%s declaredContainerPorts=[%s] serviceTargets=[%s] classification=%s listenerKind=server-socket node=%s networkNamespace=%s networkScope=%s; this is a live socket observation, not proof of external reachability",
+			"pod=%s/%s podUID=%s container=%s namespace=%s workload=%s observedListener=%s:%d/%s process=%s pid=%s socketInode=%s state=%s sample=%s samples=[%s] observedAt=%s collectionMethod=%s collector=%s declaredContainerPorts=[%s] serviceTargets=[%s] classification=%s listenerKind=server-socket node=%s networkNamespace=%s networkScope=%s; this is a live socket observation, not proof of external reachability",
 			latest.Namespace, latest.PodName, valueOr(latest.PodUID, "unknown"), valueOr(latest.Container, "unknown"), latest.Namespace,
-			pod.Owner, valueOr(latest.LocalAddress, "*"), latest.Port, latest.Protocol, valueOr(latest.Process, "unknown"), latest.PID,
+			pod.Owner, valueOr(latest.LocalAddress, "*"), latest.Port, latest.Protocol, valueOr(latest.Process, "unknown"), pidText,
 			valueOr(latest.SocketInode, "unknown"), valueOr(latest.State, "unknown"), latest.SampleID, strings.Join(sampleIDs, ", "), formatObservationTime(latest), latest.CollectionMethod, latest.Collector,
 			listenerDeclaredDesc[key], strings.Join(svcRefs, ", "), classification,
 			valueOr(latest.NodeName, "unknown"), valueOr(latest.NetworkNamespace, "unknown"), networkScope,
@@ -844,7 +848,7 @@ func detectedRuntimeAgents(input Input) []string {
 	var out []string
 	for _, r := range resources {
 		kind := strings.ToLower(r.Kind)
-		if kind != "daemonset" && kind != "deployment" && kind != "pod" && kind != "statefulset" {
+		if kind != "daemonset" && kind != "deployment" && kind != "pod" && kind != "statefulset" && kind != "replicationcontroller" {
 			continue
 		}
 		haystack := strings.ToLower(r.Name + " " + r.Labels["app.kubernetes.io/name"] + " " + r.Labels["app"])

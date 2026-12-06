@@ -221,3 +221,32 @@ func TestClassifySocketExplicitClientWinsOverListenState(t *testing.T) {
 		t.Fatal("ambiguous observation must be skipped")
 	}
 }
+
+func TestEvidenceUniqueCountsAcrossRepeatedSamples(t *testing.T) {
+	ev := &Evidence{Samples: []Sample{{ID: "sample-1"}, {ID: "sample-2"}}}
+	for sampleIndex := 0; sampleIndex < 2; sampleIndex++ {
+		for podIndex := 0; podIndex < 8; podIndex++ {
+			ev.Samples[sampleIndex].Coverage = append(ev.Samples[sampleIndex].Coverage, Coverage{
+				SampleID:  ev.Samples[sampleIndex].ID,
+				PodUID:    "pod-uid-" + string(rune('a'+podIndex)),
+				PodName:   "pod-" + string(rune('a'+podIndex)),
+				Namespace: "ns",
+				Container: "app",
+				Inspected: true,
+				Status:    CoverageInspected,
+			})
+		}
+	}
+	if got := ev.UniquePods(); got != 8 {
+		t.Fatalf("uniquePods=%d, want 8", got)
+	}
+	if got := ev.UniqueContainers(); got != 8 {
+		t.Fatalf("uniqueContainers=%d, want 8", got)
+	}
+	if got := ev.PodObservations(); got != 16 {
+		t.Fatalf("podObservations=%d, want 16", got)
+	}
+	if got := ev.ContainerObservations(); got != 16 {
+		t.Fatalf("containerObservations=%d, want 16", got)
+	}
+}

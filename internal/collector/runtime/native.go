@@ -223,7 +223,10 @@ func (c *NativeCollector) collectPod(ctx context.Context, ns string, pod *corev1
 
 	// Collect per-container process-to-socket ownership. This is best-effort:
 	// containers without a shell or without permission remain partial.
-	containerInodes := map[string]map[string]string{} // container -> inode -> process
+	// container -> inode -> process identity (name and PID). The proc script
+	// emits "<pid> <comm> <inode>"; the PID must be retained so listeners are
+	// attributed to a concrete process rather than an ambiguous zero.
+	containerInodes := map[string]map[string]processRef{}
 	containerExecErr := map[string]error{}
 	for _, cname := range containerNames {
 		out, err := c.execInContainer(ctx, ns, podName, cname, []string{"sh", "-c", procInodeScript})
@@ -262,17 +265,22 @@ func (c *NativeCollector) collectPod(ctx context.Context, ns string, pod *corev1
 	for _, entry := range entries {
 		owners := []string{}
 		for _, cname := range containerNames {
-			if m, ok := containerInodes[cname]; ok && m[entry.Inode] != "" {
-				owners = append(owners, cname)
+			if m, ok := containerInodes[cname]; ok {
+				if ref, ok := m[entry.Inode]; ok && ref.name != "" {
+					owners = append(owners, cname)
+				}
 			}
 		}
 		sort.Strings(owners)
 		owner := ""
 		process := ""
+		pid := 0
 		containerID := ""
 		if len(owners) == 1 {
 			owner = owners[0]
-			process = containerInodes[owner][entry.Inode]
+			ref := containerInodes[owner][entry.Inode]
+			process = ref.name
+			pid = ref.pid
 			containerID = containerIDByName[owner]
 		}
 		key := strings.Join([]string{ns, podName, owner, entry.Protocol, strconv.Itoa(entry.Port), entry.LocalAddress, entry.Inode}, "|")
@@ -299,6 +307,7 @@ func (c *NativeCollector) collectPod(ctx context.Context, ns string, pod *corev1
 			SocketKind:       SocketListener,
 			State:            entry.State,
 			Process:          process,
+			PID:              pid,
 			SocketInode:      entry.Inode,
 			NetworkScope:     networkScope,
 			HostNetwork:      hostNetwork,
@@ -500,8 +509,14 @@ func parseProcIP(hex string, v6 bool) string {
 	return ip.String()
 }
 
-func parseInodeProcessMap(content string) map[string]string {
-	out := map[string]string{}
+type processRef struct {
+	name   string
+	pid    int
+	hasPID bool
+}
+
+func parseInodeProcessMap(content string) map[string]processRef {
+	out := map[string]processRef{}
 	for _, line := range strings.Split(content, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 3 {
@@ -511,9 +526,16 @@ func parseInodeProcessMap(content string) map[string]string {
 		if inode == "" || inode == "0" {
 			continue
 		}
-		if _, ok := out[inode]; !ok {
-			out[inode] = fields[1]
+		if _, ok := out[inode]; ok {
+			continue
 		}
+		pid := 0
+		hasPID := false
+		if p, err := strconv.Atoi(strings.TrimSpace(fields[0])); err == nil {
+			pid = p
+			hasPID = true
+		}
+		out[inode] = processRef{name: fields[1], pid: pid, hasPID: hasPID}
 	}
 	return out
 }

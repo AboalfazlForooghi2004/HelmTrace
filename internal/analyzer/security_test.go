@@ -207,7 +207,71 @@ func TestSecurityAnalyzer_ResourceLimitFindingDescribesMissingFields(t *testing.
 	if f == nil {
 		t.Fatalf("expected HT-SEC-011, got %+v", fnds)
 	}
-	if !strings.Contains(f.Title, "limits are not configured") || !strings.Contains(f.Evidence, "missing resources=requests") {
+	if !strings.Contains(f.Title, "resource requests and limits are not fully configured") || !strings.Contains(f.Evidence, "missing resources=requests") {
 		t.Fatalf("finding must describe the missing resource fields: %+v", f)
+	}
+}
+
+func rcWithPodSpec(name, ns string, podSpec map[string]any) manifest.Resource {
+	return manifest.Resource{APIVersion: "v1", Kind: "ReplicationController", Namespace: ns, Name: name, Source: manifest.SourceRef{TemplatePath: "templates/rc.yaml"}, Raw: map[string]any{"apiVersion": "v1", "kind": "ReplicationController", "metadata": map[string]any{"name": name, "namespace": ns}, "spec": map[string]any{"replicas": 1, "selector": map[string]any{"app": name}, "template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": name}}, "spec": podSpec}}}}
+}
+
+func TestSecurityAnalyzer_ReplicationControllerPrivilegedTriggersHTSEC001(t *testing.T) {
+	r := rcWithPodSpec("rc", "ns", map[string]any{"containers": []any{map[string]any{
+		"name": "app", "image": "nginx",
+		"securityContext": map[string]any{"privileged": true},
+		"resources":       map[string]any{"requests": map[string]any{"cpu": "100m"}, "limits": map[string]any{"cpu": "200m"}},
+	}}})
+	fnds, checks, err := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := findRule(fnds, "HT-SEC-001")
+	if f == nil || f.Resource.Kind != "ReplicationController" || f.Resource.Name != "rc" {
+		t.Fatalf("expected HT-SEC-001 for ReplicationController rc, got %+v checks=%+v", fnds, checks)
+	}
+}
+
+func TestSecurityAnalyzer_ReplicationControllerSecureDoesNotTriggerHTSEC001(t *testing.T) {
+	r := rcWithPodSpec("rc", "ns", map[string]any{"containers": []any{map[string]any{
+		"name": "app", "image": "nginx",
+		"securityContext": map[string]any{"privileged": false},
+		"resources":       map[string]any{"requests": map[string]any{"cpu": "100m"}, "limits": map[string]any{"cpu": "200m"}},
+	}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-001") {
+		t.Fatalf("unexpected HT-SEC-001: %+v", fnds)
+	}
+}
+
+func TestSecurityAnalyzer_ReplicationControllerMissingTemplateIsSafe(t *testing.T) {
+	r := manifest.Resource{APIVersion: "v1", Kind: "ReplicationController", Namespace: "ns", Name: "rc", Source: manifest.SourceRef{TemplatePath: "templates/rc.yaml"}, Raw: map[string]any{"apiVersion": "v1", "kind": "ReplicationController", "metadata": map[string]any{"name": "rc", "namespace": "ns"}, "spec": map[string]any{"replicas": 1}}}
+	fnds, checks, err := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRule(fnds, "HT-SEC-001") {
+		t.Fatalf("missing template must not produce privileged finding: %+v", fnds)
+	}
+	if len(checks) == 0 || checks[0].Status != findings.CheckCompleted {
+		t.Fatalf("unexpected checks: %+v", checks)
+	}
+}
+
+func TestSecurityAnalyzer_MultipleReplicationControllersAreIndependent(t *testing.T) {
+	r1 := rcWithPodSpec("rc-a", "ns", map[string]any{"containers": []any{map[string]any{"name": "app", "image": "nginx", "securityContext": map[string]any{"privileged": true}, "resources": map[string]any{"requests": map[string]any{"cpu": "100m"}, "limits": map[string]any{"cpu": "200m"}}}}})
+	r2 := rcWithPodSpec("rc-b", "ns", map[string]any{"containers": []any{map[string]any{"name": "app", "image": "nginx", "securityContext": map[string]any{"privileged": false}, "resources": map[string]any{"requests": map[string]any{"cpu": "100m"}, "limits": map[string]any{"cpu": "200m"}}}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r1, r2}}})
+	if !hasRule(fnds, "HT-SEC-001") {
+		t.Fatalf("expected at least one HT-SEC-001: %+v", fnds)
+	}
+	var privilegedNames []string
+	for _, f := range fnds {
+		if f.RuleID == "HT-SEC-001" {
+			privilegedNames = append(privilegedNames, f.Resource.Name)
+		}
+	}
+	if len(privilegedNames) != 1 || privilegedNames[0] != "rc-a" {
+		t.Fatalf("expected exactly rc-a privileged, got %v", privilegedNames)
 	}
 }

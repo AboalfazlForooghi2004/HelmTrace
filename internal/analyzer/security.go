@@ -155,8 +155,8 @@ func analyzeContainerSecurity(r manifest.Resource, c containerSpec, podSpec map[
 
 	missing := missingResourceLimits(c.Raw)
 	if len(missing) > 0 {
-		f := makeFinding("HT-SEC-011", "Container resource limits are not configured", findings.SeverityLow, r, c.Name,
-			"The container does not declare complete resource requests and limits. This is a reliability and hardening observation; it does not prove the workload is currently unhealthy.",
+		f := makeFinding("HT-SEC-011", "Container resource requests and limits are not fully configured", findings.SeverityLow, r, c.Name,
+			"The container does not declare both complete resource requests and complete resource limits. missing resources lists only the requests or limits object that is absent or empty; it does not validate individual CPU or memory values. This is a reliability and hardening observation; it does not prove the workload is currently unhealthy.",
 			fmt.Sprintf("container=%s missing resources=%s; set CPU and memory requests and limits to bound scheduling and consumption", c.Name, strings.Join(missing, ",")),
 			"Set CPU and memory requests/limits appropriate for the workload to bound resource consumption.")
 		f.Category = findings.CategoryReliability

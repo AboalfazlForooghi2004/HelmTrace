@@ -119,31 +119,24 @@ func collectRuntimeEvidence(cmd *cobra.Command, req runtimeEvidenceRequest) (*ru
 				Required: false, Reason: reason, Error: sanitizeRuntimeError(err),
 			}}
 		}
-		pods := 0
-		containers := 0
+		uniquePods := ev.UniquePods()
+		uniqueContainers := ev.UniqueContainers()
+		podObservations := ev.PodObservations()
+		containerObservations := ev.ContainerObservations()
 		completeContainers := 0
 		partialContainers := 0
 		failedContainers := 0
-		listeners := ev.ListenerCount()
-		clients := ev.ClientCount()
-		for _, sample := range ev.Samples {
-			seenPods := map[string]bool{}
-			for _, coverage := range sample.Coverage {
-				containers++
-				if coverage.EffectiveStatus() == runtime.CoverageInspected {
-					completeContainers++
-				} else if coverage.EffectiveStatus() == runtime.CoveragePartial {
-					partialContainers++
-				} else if coverage.EffectiveStatus() == runtime.CoverageFailed {
-					failedContainers++
-				}
-				if !seenPods[coverage.Namespace+"/"+coverage.PodName] {
-					seenPods[coverage.Namespace+"/"+coverage.PodName] = true
-					pods++
-				}
+		for _, coverage := range ev.Coverage() {
+			if coverage.EffectiveStatus() == runtime.CoverageInspected {
+				completeContainers++
+			} else if coverage.EffectiveStatus() == runtime.CoveragePartial {
+				partialContainers++
+			} else if coverage.EffectiveStatus() == runtime.CoverageFailed {
+				failedContainers++
 			}
 		}
-		// pods is counted per sample; report unique-ish total container coverage.
+		listeners := ev.ListenerCount()
+		clients := ev.ClientCount()
 		first, last := ev.Samples[0].ObservedAt, ev.Samples[len(ev.Samples)-1].ObservedAt
 		for _, s := range ev.Samples {
 			if s.ObservedAt.Before(first) {
@@ -153,8 +146,8 @@ func collectRuntimeEvidence(cmd *cobra.Command, req runtimeEvidenceRequest) (*ru
 				last = s.ObservedAt
 			}
 		}
-		reason := fmt.Sprintf("collected %d runtime sample(s) natively from %s (source=%s method=%s interval=%s firstSample=%s lastSample=%s pods=%d containers=%d completeContainers=%d partialContainers=%d failedContainers=%d listenerObservations=%d clientObservations=%d); collection uses read-only pods/exec and creates no Kubernetes resources",
-			len(ev.Samples), ns, ev.Source, ev.CollectionMethod, interval, first.UTC().Format(time.RFC3339), last.UTC().Format(time.RFC3339), pods, containers, completeContainers, partialContainers, failedContainers, listeners, clients)
+		reason := fmt.Sprintf("collected %d runtime sample(s) natively from %s (source=%s method=%s interval=%s firstSample=%s lastSample=%s uniquePods=%d uniqueContainers=%d podObservations=%d containerObservations=%d completeContainers=%d partialContainers=%d failedContainers=%d listenerObservations=%d clientObservations=%d); collection uses read-only pods/exec and creates no Kubernetes resources",
+			len(ev.Samples), ns, ev.Source, ev.CollectionMethod, interval, first.UTC().Format(time.RFC3339), last.UTC().Format(time.RFC3339), uniquePods, uniqueContainers, podObservations, containerObservations, completeContainers, partialContainers, failedContainers, listeners, clients)
 		checks := []findings.CheckResult{
 			{Name: "runtime-native", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationRuntime, Reason: reason},
 			{Name: "runtime-native-cleanup", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationRuntime, Reason: "no temporary Kubernetes resources were created by native collection; nothing to clean up"},

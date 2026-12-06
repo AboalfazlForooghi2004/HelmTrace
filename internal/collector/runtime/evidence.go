@@ -304,6 +304,54 @@ func (e *Evidence) UninspectedContainers() int {
 	return n
 }
 
+// UniquePods returns the number of distinct Pods observed across all samples.
+// Pod UID is preferred; namespace/name is used only when UID is unavailable.
+func (e *Evidence) UniquePods() int {
+	seen := map[string]bool{}
+	for _, c := range e.Coverage() {
+		seen[podIdentity(c)] = true
+	}
+	return len(seen)
+}
+
+// UniqueContainers returns the number of distinct Pod containers observed across
+// all samples. Counts are not multiplied by the number of samples.
+func (e *Evidence) UniqueContainers() int {
+	seen := map[string]bool{}
+	for _, c := range e.Coverage() {
+		seen[podIdentity(c)+"\x00"+strings.TrimSpace(c.Container)] = true
+	}
+	return len(seen)
+}
+
+// PodObservations returns the number of Pod observations across samples. A Pod
+// observed in two samples counts twice, while repeated container records for
+// the same Pod in one sample count once.
+func (e *Evidence) PodObservations() int {
+	seen := map[string]bool{}
+	for _, c := range e.Coverage() {
+		sampleID := strings.TrimSpace(c.SampleID)
+		if sampleID == "" {
+			sampleID = "unknown-sample"
+		}
+		seen[sampleID+"\x00"+podIdentity(c)] = true
+	}
+	return len(seen)
+}
+
+// ContainerObservations returns the number of container coverage records across
+// all samples. Repeated samples are counted separately.
+func (e *Evidence) ContainerObservations() int {
+	return len(e.Coverage())
+}
+
+func podIdentity(c Coverage) string {
+	if uid := strings.TrimSpace(c.PodUID); uid != "" {
+		return uid
+	}
+	return strings.TrimSpace(c.Namespace) + "/" + strings.TrimSpace(c.PodName)
+}
+
 // ListenerCount returns the number of listener observations across all samples.
 func (e *Evidence) ListenerCount() int {
 	n := 0

@@ -34,7 +34,7 @@ type containerPort struct {
 
 func workloadKinds() map[string]bool {
 	return map[string]bool{
-		"deployment": true, "statefulset": true, "daemonset": true, "job": true, "cronjob": true, "pod": true, "replicaset": true,
+		"deployment": true, "statefulset": true, "daemonset": true, "job": true, "cronjob": true, "pod": true, "replicaset": true, "replicationcontroller": true,
 	}
 }
 
@@ -52,7 +52,7 @@ func extractPodTemplate(r manifest.Resource) (podTemplate, bool) {
 		podSpec, _ = r.Raw["spec"].(map[string]any)
 		podMeta, _ = r.Raw["metadata"].(map[string]any)
 		pt.IsWorkloadPod = true
-	case "deployment", "replicaset", "daemonset", "statefulset", "job":
+	case "deployment", "replicaset", "daemonset", "statefulset", "job", "replicationcontroller":
 		spec, _ := r.Raw["spec"].(map[string]any)
 		tmpl, _ := spec["template"].(map[string]any)
 		podSpec, _ = tmpl["spec"].(map[string]any)
