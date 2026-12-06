@@ -10,7 +10,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const toolVersion = "0.2.0-dev"
+const toolVersion = "v0.1.0"
 
 // Options holds CLI wiring dependencies.
 type Options struct {

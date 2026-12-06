@@ -16,7 +16,7 @@ func TestRenderFullNoFindings(t *testing.T) {
 	r := NewTerminalReporter(TerminalOptions{})
 	var buf bytes.Buffer
 	err := r.Render(&buf, findings.AnalysisResult{
-		ToolVersion: "0.2.0-dev",
+		ToolVersion: "v0.1.0",
 		Target:      findings.AnalysisTarget{ChartPath: "./chart", Namespace: "default", Mode: "scan"},
 		GeneratedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		Checks:      []findings.CheckResult{{Name: "helm-render", Status: findings.CheckCompleted, VerificationMethod: findings.VerificationStatic}},
@@ -170,7 +170,7 @@ func TestRenderShowsEffectiveConfiguration(t *testing.T) {
 	r := NewTerminalReporter(TerminalOptions{})
 	var buf bytes.Buffer
 	err := r.Render(&buf, findings.AnalysisResult{
-		ToolVersion: "0.2.0-dev",
+		ToolVersion: "v0.1.0",
 		Target: findings.AnalysisTarget{
 			ChartPath: "./chart", ChartVersion: "1.2.3", Namespace: "prod", Mode: "scan",
 			ValuesFiles: []string{"values.yaml", "values-prod.yaml"}, SetOverrides: 2,
