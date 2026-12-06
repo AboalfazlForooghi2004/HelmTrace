@@ -4,6 +4,16 @@ HelmTrace is a Kubernetes assurance CLI that analyzes Helm charts, installed rel
 
 > **Status:** Active implementation on `feature/gate-2-helm-renderer`. Local static scan, read-only Kubernetes analyze/compare, explicitly requested Trivy image scanning with guided installation and database preflight, always-on native Kubernetes security controls (a curated Kubescape-compatible subset), RBAC/image/exposure/PVC-coverage rules, live selector/NetworkPolicy correlation, runtime listening-socket correlation from exported evidence files, conservative finding correlation, and terminal reporting are implemented. HelmTrace does not bundle or install a runtime agent. Native collection uses existing Pods only. JSON/SARIF export is not implemented.
 
+## Installation
+
+Install HelmTrace with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hes4mak/HelmTrace/v0.1.0/install.sh | sh
+```
+
+See [docs/installation/download-guide.md](docs/installation/download-guide.md) for custom install locations and building from source.
+
 ## Operating Modes
 
 ### Local Mode (no cluster required)
