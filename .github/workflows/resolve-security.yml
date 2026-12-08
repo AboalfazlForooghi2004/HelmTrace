@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           go get go@1.26.11
-          go get helm.sh/helm/v3@v3.18.5 github.com/containerd/containerd@v1.7.36 github.com/docker/docker@v25.0.13+incompatible github.com/klauspost/compress@v1.20.2 github.com/gorilla/websocket@v1.5.1 github.com/moby/spdystream@v0.5.1 golang.org/x/net@v0.60.0 golang.org/x/text@v0.39.0 golang.org/x/crypto@v0.58.1-0.20261009181718-2f1f834330b2
+          go get helm.sh/helm/v3@v3.18.5 github.com/containerd/containerd@v1.7.36 github.com/docker/docker@v25.0.13+incompatible github.com/klauspost/compress@v1.20.2 github.com/gorilla/websocket@v1.5.4-0.20250319132907-e064f32e3674 github.com/moby/spdystream@v0.5.1 golang.org/x/net@v0.60.0 golang.org/x/text@v0.43.0 golang.org/x/crypto@v0.58.1-0.20261009181718-2f1f834330b2
           go mod tidy
           go mod verify
           echo BEGIN_GENERATED_GO_MOD
