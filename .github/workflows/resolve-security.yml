@@ -1,0 +1,45 @@
+name: Resolve security dependencies
+on:
+  push:
+    branches: [security/resolve-dependencies]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Scan original base
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          status=0
+          "$RUNNER_TEMP/bin/govulncheck" ./... > "$RUNNER_TEMP/base.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/base.txt"
+          [[ "$status" == 0 || "$status" == 3 ]]
+      - name: Resolve patched modules
+        run: |
+          set -euo pipefail
+          go get go@1.26.11
+          go get helm.sh/helm/v3@v3.18.5 github.com/containerd/containerd@v1.7.36 github.com/docker/docker@v25.0.13+incompatible github.com/klauspost/compress@v1.20.2 github.com/gorilla/websocket@v1.5.1 github.com/moby/spdystream@v0.5.1 golang.org/x/net@v0.60.0 golang.org/x/text@v0.39.0 golang.org/x/crypto@v0.58.1-0.20261009181718-2f1f834330b2
+          go mod tidy
+          go mod verify
+          echo BEGIN_GENERATED_GO_MOD
+          cat go.mod
+          echo END_GENERATED_GO_MOD
+          echo BEGIN_GENERATED_GO_SUM
+          cat go.sum
+          echo END_GENERATED_GO_SUM
+      - name: Build and test
+        run: |
+          go vet ./...
+          go build ./...
+          go test -race -count=1 -timeout=12m ./...
+      - name: Check remaining vulnerabilities
+        run: "$RUNNER_TEMP/bin/govulncheck" ./...
