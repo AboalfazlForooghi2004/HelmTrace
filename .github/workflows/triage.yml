@@ -1,0 +1,89 @@
+name: Contribution triage
+on:
+  issues:
+    types: [opened, reopened, edited]
+  pull_request_target:
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+concurrency:
+  group: triage-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+jobs:
+  classify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Metadata only. Never check out a contributor branch in this workflow.
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const repo = context.repo;
+            const pr = context.payload.pull_request;
+            const item = pr || context.payload.issue;
+            const number = item.number;
+            const names = new Set();
+            const title = item.title || '';
+            const rules = {
+              'type: bug': ['d73a4a', /\b(bug|fix|crash|regression|panic|error)\b/i],
+              'type: enhancement': ['a2eeef', /\b(feat(?:ure)?|enhance(?:ment)?|add|improve)\b/i],
+              'type: docs': ['0075ca', /\b(doc(?:s|umentation)?|readme|typo)\b/i],
+              'type: question': ['d876e3', /\b(question|how to|help)\b/i],
+              'type: needs-triage': ['fbca04', null],
+              'area: networking': ['bfdadc', /network|networkpolicy|\brbac\b|selector|service|port/i],
+              'area: runtime': ['bfdadc', /runtime|socket|listener|evidence/i],
+              'area: security': ['bfdadc', /security|vulnerab|trivy|kubescape|\brbac\b/i],
+              'area: helm': ['bfdadc', /\bhelm\b|render|chart|\bcrd\b|hook/i],
+              'area: drift': ['bfdadc', /drift|compare/i],
+              'area: ci': ['bfdadc', /\bci\b|workflow|pipeline|github actions/i],
+              'area: cli': ['bfdadc', /\bcli\b|exit code|command|report/i],
+              'area: tests': ['bfdadc', /\btest(s|ing)?\b/i],
+            };
+            for (const [label, [, regex]] of Object.entries(rules)) {
+              if (regex && regex.test(title)) names.add(label);
+            }
+            if (pr) {
+              const files = await github.paginate(github.rest.pulls.listFiles, {...repo, pull_number: number, per_page: 100});
+              const paths = files.flatMap(f => [f.filename, f.previous_filename || '']);
+              const pathRules = {
+                'area: networking': /internal\/analyzer\/(live_)?(networkpolicy|selector|ports|live_selector)/i,
+                'area: runtime': /internal\/(collector\/runtime\/|analyzer\/runtime_|cli\/runtime)/,
+                'area: security': /internal\/(security\/|analyzer\/(security|images|rbac|kubescape|pvc))/,
+                'area: helm': /^(internal\/helm\/|testdata\/charts\/)/,
+                'area: drift': /internal\/(analyzer\/.*drift|cli\/compare)/,
+                'area: ci': /^\.github\//,
+                'area: cli': /^(internal\/(cli|report)\/|main\.go$)/,
+                'area: tests': /(_test\.go$|^test\/|^testdata\/)/,
+                'type: docs': /^(docs\/|README\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$)/i,
+              };
+              for (const [label, regex] of Object.entries(pathRules)) {
+                if (paths.some(p => regex.test(p))) names.add(label);
+              }
+            }
+            if (![...names].some(n => n.startsWith('type: '))) names.add('type: needs-triage');
+            for (const name of names) {
+              try { await github.rest.issues.getLabel({...repo, name}); }
+              catch (e) {
+                if (e.status !== 404) throw e;
+                try { await github.rest.issues.createLabel({...repo, name, color: rules[name][0], description: 'HelmTrace automated triage'}); }
+                catch (createError) {
+                  if (createError.status !== 422) throw createError;
+                  await github.rest.issues.getLabel({...repo, name});
+                }
+              }
+            }
+            // Only automation-owned label names are reconciled. Other labels stay intact.
+            const existing = await github.paginate(github.rest.issues.listLabelsOnIssue, {...repo, issue_number: number, per_page: 100});
+            for (const label of existing) {
+              if (Object.hasOwn(rules, label.name) && !names.has(label.name)) {
+                try { await github.rest.issues.removeLabel({...repo, issue_number: number, name: label.name}); }
+                catch (e) { if (e.status !== 404) throw e; }
+              }
+            }
+            if (names.size) await github.rest.issues.addLabels({...repo, issue_number: number, labels: [...names]});
+            if (!pr && context.payload.action === 'opened' && item.user.login !== repo.owner) {
+              await github.rest.issues.createComment({...repo, issue_number: number,
+                body: `@${repo.owner} A new issue needs a look. The labels are suggestions.`});
+            }

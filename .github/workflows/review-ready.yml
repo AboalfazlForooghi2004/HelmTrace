@@ -1,0 +1,49 @@
+name: Maintainer review notification
+on:
+  workflow_run:
+    workflows: [HelmTrace CI]
+    types: [completed]
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: write
+jobs:
+  notify:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Trusted default-branch workflow; do not download artifacts or execute PR code.
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const repo = context.repo;
+            const run = context.payload.workflow_run;
+            if (!run.head_repository || !run.head_branch || !run.head_sha) return;
+            if (run.repository?.id !== context.payload.repository.id) return;
+            if (!run.path?.split('@')[0].endsWith('.github/workflows/ci.yml')) return;
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              ...repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100
+            });
+            for (const required of ['quality','stability','security','live-smoke','ci-gate']) {
+              if (!jobs.some(j => j.name === required && j.conclusion === 'success')) return;
+            }
+            const head = `${run.head_repository.owner.login}:${run.head_branch}`;
+            const candidates = await github.paginate(github.rest.pulls.list, {...repo, state:'open', head, per_page:100});
+            const linked = new Set((run.pull_requests || []).map(p => p.number));
+            const matching = candidates.filter(p =>
+              p.head.repo?.id === run.head_repository.id && p.head.sha === run.head_sha &&
+              (!linked.size || linked.has(p.number)));
+            if (matching.length !== 1) { core.notice('No uniquely verified current PR; skipping notification.'); return; }
+            const {data: pr} = await github.rest.pulls.get({...repo, pull_number: matching[0].number});
+            if (pr.state !== 'open' || pr.draft || pr.head.sha !== run.head_sha) return;
+            if (pr.user.login === repo.owner) { core.notice('Owner-authored PR; independent review is needed.'); return; }
+            const marker = `<!-- helmtrace-ci-review:${run.head_sha} -->`;
+            const comments = await github.paginate(github.rest.issues.listComments, {...repo, issue_number:pr.number, per_page:100});
+            if (comments.some(c => c.user?.login === 'github-actions[bot]' && c.body?.includes(marker))) return;
+            if (!(pr.requested_reviewers || []).some(r => r.login === repo.owner)) {
+              await github.rest.pulls.requestReviewers({...repo, pull_number:pr.number, reviewers:[repo.owner]});
+            }
+            await github.rest.issues.createComment({...repo, issue_number:pr.number,
+              body: `${marker}\n@${repo.owner} All CI checks passed for commit \`${run.head_sha}\`. Please review and merge if everything looks good.\n\n[CI run](${run.html_url})\n\nThis is not automatic approval.`});

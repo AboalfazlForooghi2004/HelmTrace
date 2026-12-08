@@ -1,0 +1,114 @@
+name: HelmTrace CI
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: helmtrace-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Formatting and dependencies
+        run: |
+          set -euo pipefail
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then printf '%s\n' "$unformatted"; exit 1; fi
+          go mod verify
+          go vet ./...
+          bash -n install.sh
+      - name: Build and CLI smoke
+        run: |
+          go build -trimpath -o "$RUNNER_TEMP/helmtrace" .
+          bash .github/scripts/smoke.sh "$RUNNER_TEMP/helmtrace"
+  stability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Unit and offline integration tests with race detector
+        run: go test -race -count=1 -shuffle=on -timeout=12m -coverprofile=coverage.out ./...
+      - name: Repeat regression and collector tests
+        run: go test -count=3 -shuffle=on -timeout=10m ./internal/analyzer/... ./internal/collector/... ./test/integration/...
+      - name: Coverage summary
+        run: |
+          go tool cover -func=coverage.out | tail -n 1 | tee -a "$GITHUB_STEP_SUMMARY"
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Reachable Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+  live-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Install pinned test tools
+        run: |
+          set -euo pipefail
+          go install sigs.k8s.io/kind@v0.27.0
+          dir=$(mktemp -d)
+          cd "$dir"
+          archive=helm-v3.17.3-linux-amd64.tar.gz
+          curl --retry 3 -fsSLO "https://get.helm.sh/$archive"
+          curl --retry 3 -fsSLO "https://get.helm.sh/$archive.sha256sum"
+          sha256sum -c "$archive.sha256sum"
+          tar -xzf "$archive"
+          mkdir -p "$RUNNER_TEMP/helm-bin"
+          install -m 0755 linux-amd64/helm "$RUNNER_TEMP/helm-bin/helm"
+          echo "$RUNNER_TEMP/helm-bin" >> "$GITHUB_PATH"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Live Kubernetes regression
+        run: |
+          go build -trimpath -o "$RUNNER_TEMP/helmtrace" .
+          bash .github/scripts/live-smoke.sh "$RUNNER_TEMP/helmtrace"
+      - name: Destroy ephemeral cluster
+        if: always()
+        run: |
+          if command -v kind >/dev/null; then kind delete cluster --name helmtrace-ci; fi
+  ci-gate:
+    name: ci-gate
+    runs-on: ubuntu-24.04
+    if: always()
+    needs: [quality, stability, security, live-smoke]
+    permissions: {}
+    steps:
+      - name: Require every check to pass
+        env:
+          QUALITY: ${{ needs.quality.result }}
+          STABILITY: ${{ needs.stability.result }}
+          SECURITY: ${{ needs.security.result }}
+          LIVE: ${{ needs.live-smoke.result }}
+        run: |
+          for result in "$QUALITY" "$STABILITY" "$SECURITY" "$LIVE"; do
+            [[ "$result" == success ]] || exit 1
+          done
