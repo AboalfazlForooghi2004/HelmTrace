@@ -9,10 +9,15 @@ function parseReport(report) {
     const header=line.match(/^\s*Vulnerability #\d+:\s*(GO-\d{4}-\d+)\s*$/);
     if(header) {
       if(current && !current.component) throw Error("Missing component for "+current.id);
-      current={id:header[1],component:null}; items.push(current); continue;
+      current={id:header[1],component:null,stdlib:false}; items.push(current); continue;
     }
+    if (current && /^\s*Standard library\s*$/.test(line)) current.stdlib=true;
     const component=line.match(/^\s*Found in:\s*(\S+@\S+)\s*$/);
-    if(component && current && !current.component) current.component=component[1];
+    if(component && current && !current.component) {
+      const version=component[1].slice(component[1].lastIndexOf('@')+1);
+      if (current.stdlib && !/^go\d+\.\d+(?:\.\d+)?(?:[a-z]+\d+)?$/.test(version)) throw Error('Invalid Go version in standard library finding');
+      current.component=current.stdlib ? 'stdlib@'+version : component[1];
+    }
   }
   if(items.some(i=>!i.component)) throw Error("Incomplete finding in scan output");
   const totals=[...report.matchAll(/Your code is affected by (\d+) vulnerabilit(?:y|ies)\b/g)].map(m=>Number(m[1]));
@@ -40,6 +45,13 @@ if (process.argv[2] === '--self-test') {
   assert.throws(() => assess('', 1, []));
   assert.throws(() => assess(report, 0, []));
   assert.throws(() => assess(report.replace('Found in:', 'Missing:'), 3, []));
+  const std = (pkg, version) => 'Vulnerability #1: GO-2026-6608\n  Standard library\n  Found in: '+pkg+'@'+version+'\nYour code is affected by 1 vulnerability from the Go standard library.';
+  const stdKey = 'GO-2026-6608\tstdlib@go1.25';
+  assert.equal(assess(std('net/textproto','go1.25'), 3, [stdKey]).known.length, 1);
+  assert.equal(assess(std('mime/multipart','go1.25'), 3, [stdKey]).fresh.length, 0);
+  assert.equal(assess(std('mime/multipart','go1.26'), 3, [stdKey]).fresh.length, 1);
+  assert.equal(assess(std('mime/multipart','go1.25').replace('GO-2026-6608','GO-2026-9999'), 3, [stdKey]).fresh.length, 1);
+  assert.throws(() => assess(std('mime/multipart','v1.0.0'), 3, [stdKey]));
   console.log('Security gate self-tests passed.');
 } else {
   try {
