@@ -46,4 +46,4 @@ jobs:
               await github.rest.pulls.requestReviewers({...repo, pull_number:pr.number, reviewers:[repo.owner]});
             }
             await github.rest.issues.createComment({...repo, issue_number:pr.number,
-              body: `${marker}\n@${repo.owner} All CI checks passed for commit \`${run.head_sha}\`. Please review and merge if everything looks good.\n\n[CI run](${run.html_url})\n\nThis is not automatic approval.`});
+              body: `${marker}\n@${repo.owner} All CI checks passed for commit \`${run.head_sha}\`. Please review and merge if everything looks good.\n\n[CI run](${run.html_url})\n\nKnown security baseline findings may remain; review the CI summary. This is not automatic approval.`});

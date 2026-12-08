@@ -1,5 +1,11 @@
 name: Contribution triage
 on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to label manually
+        type: number
+        required: true
   issues:
     types: [opened, reopened, edited]
   pull_request_target:
@@ -9,7 +15,7 @@ permissions:
   issues: write
   pull-requests: write
 concurrency:
-  group: triage-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number }}
+  group: triage-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: false
 jobs:
   classify:
@@ -21,7 +27,12 @@ jobs:
         with:
           script: |
             const repo = context.repo;
-            const pr = context.payload.pull_request;
+            let pr = context.payload.pull_request;
+            if (context.eventName === 'workflow_dispatch') {
+              const number = Number(context.payload.inputs.pr_number);
+              if (!Number.isSafeInteger(number) || number < 1) throw Error('Invalid PR number');
+              pr = (await github.rest.pulls.get({...repo, pull_number: number})).data;
+            }
             const item = pr || context.payload.issue;
             const number = item.number;
             const names = new Set();
@@ -50,13 +61,13 @@ jobs:
               const pathRules = {
                 'area: networking': /internal\/analyzer\/(live_)?(networkpolicy|selector|ports|live_selector)/i,
                 'area: runtime': /internal\/(collector\/runtime\/|analyzer\/runtime_|cli\/runtime)/,
-                'area: security': /internal\/(security\/|analyzer\/(security|images|rbac|kubescape|pvc))/,
+                'area: security': /internal\/(security\/|analyzer\/(security|images|rbac|kubescape|pvc))|^\.github\/(security-baseline\.tsv|scripts\/security-gate\.cjs)$/,
                 'area: helm': /^(internal\/helm\/|testdata\/charts\/)/,
                 'area: drift': /internal\/(analyzer\/.*drift|cli\/compare)/,
                 'area: ci': /^\.github\//,
                 'area: cli': /^(internal\/(cli|report)\/|main\.go$)/,
-                'area: tests': /(_test\.go$|^test\/|^testdata\/)/,
-                'type: docs': /^(docs\/|README\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$)/i,
+                'area: tests': /(_test\.go$|^test\/|^testdata\/|^\.github\/scripts\/)/,
+                'type: docs': /^(docs\/|README\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$|PIPELINE-SETUP\.md$)/i,
               };
               for (const [label, regex] of Object.entries(pathRules)) {
                 if (paths.some(p => regex.test(p))) names.add(label);

@@ -60,8 +60,16 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      - name: Reachable Go vulnerabilities
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+      - name: Test the security gate
+        run: node .github/scripts/security-gate.cjs --self-test
+      - name: Scan and check against the security baseline
+        run: |
+          set -euo pipefail
+          GOBIN="$RUNNER_TEMP/helmtrace-security-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          status=0
+          "$RUNNER_TEMP/helmtrace-security-bin/govulncheck" ./... > "$RUNNER_TEMP/govulncheck.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/govulncheck.txt"
+          node .github/scripts/security-gate.cjs "$RUNNER_TEMP/govulncheck.txt" "$status" .github/security-baseline.tsv
   live-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
