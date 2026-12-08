@@ -14,7 +14,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: '1.26.11'
+          go-version: '1.25.0'
           cache: false
       - name: Scan original base
         run: |
@@ -23,6 +23,10 @@ jobs:
           "$RUNNER_TEMP/bin/govulncheck" ./... > "$RUNNER_TEMP/base.txt" 2>&1 || status=$?
           cat "$RUNNER_TEMP/base.txt"
           [[ "$status" == 0 || "$status" == 3 ]]
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.26.11'
+          cache: false
       - name: Resolve patched modules
         run: |
           set -euo pipefail
@@ -42,4 +46,6 @@ jobs:
           go build ./...
           go test -race -count=1 -timeout=12m ./...
       - name: Check remaining vulnerabilities
-        run: "$RUNNER_TEMP/bin/govulncheck" ./...
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          "$RUNNER_TEMP/bin/govulncheck" ./...
