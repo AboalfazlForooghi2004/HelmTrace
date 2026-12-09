@@ -7,32 +7,20 @@ permissions:
 jobs:
   resolve:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: 1d47622eacce5e7ef2161982d4243064bbcdaaa3
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: '1.25.0'
+          go-version-file: go.mod
           cache: false
-      - name: Scan original base
-        run: |
-          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-          status=0
-          "$RUNNER_TEMP/bin/govulncheck" ./... > "$RUNNER_TEMP/base.txt" 2>&1 || status=$?
-          cat "$RUNNER_TEMP/base.txt"
-          [[ "$status" == 0 || "$status" == 3 ]]
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
-        with:
-          go-version: '1.26.11'
-          cache: false
-      - name: Resolve patched modules
+      - name: Upgrade Helm SDK
         run: |
           set -euo pipefail
-          go get go@1.26.11
-          go get helm.sh/helm/v3@v3.18.5 github.com/containerd/containerd@v1.7.36 github.com/docker/docker@v25.0.13+incompatible github.com/klauspost/compress@v1.20.2 github.com/gorilla/websocket@v1.5.4-0.20250319132907-e064f32e3674 github.com/moby/spdystream@v0.5.1 golang.org/x/net@v0.60.0 golang.org/x/text@v0.43.0 golang.org/x/crypto@v0.58.1-0.20261009181718-2f1f834330b2
-          go get oras.land/oras-go/v2@v2.6.2
+          go get helm.sh/helm/v3@v3.21.4
           go mod tidy
           go mod verify
           echo BEGIN_GENERATED_GO_MOD
@@ -41,12 +29,53 @@ jobs:
           echo BEGIN_GENERATED_GO_SUM
           cat go.sum
           echo END_GENERATED_GO_SUM
+      - name: Verify OpenPGP dependency migration
+        run: |
+          set -euo pipefail
+          go list -deps ./... > "$RUNNER_TEMP/deps.txt"
+          if grep -E '^golang.org/x/crypto/openpgp(/|$)' "$RUNNER_TEMP/deps.txt"; then
+            echo "Deprecated OpenPGP still present"
+            exit 1
+          fi
+          grep -E '^github.com/ProtonMail/go-crypto/openpgp(/|$)' "$RUNNER_TEMP/deps.txt"
       - name: Build and test
         run: |
+          set -euo pipefail
           go vet ./...
-          go build ./...
-          go test -race -count=1 -timeout=12m ./...
-      - name: Check remaining vulnerabilities
+          go build -trimpath -o "$RUNNER_TEMP/helmtrace" .
+          go test -race -count=1 -shuffle=on -timeout=12m ./...
+          go test -count=3 -shuffle=on -timeout=10m ./internal/analyzer/... ./internal/collector/... ./test/integration/...
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: e5b57a0e972be98b5d6aa00157f4ca5f8ccbb404
+          path: .ci-reference
+          persist-credentials: false
+      - name: CLI regression
+        run: bash .ci-reference/.github/scripts/smoke.sh "$RUNNER_TEMP/helmtrace"
+      - name: Install pinned live test tools
         run: |
+          set -euo pipefail
+          go install sigs.k8s.io/kind@v0.27.0
+          dir=$(mktemp -d)
+          cd "$dir"
+          archive=helm-v3.17.3-linux-amd64.tar.gz
+          curl --retry 3 -fsSLO "https://get.helm.sh/$archive"
+          curl --retry 3 -fsSLO "https://get.helm.sh/$archive.sha256sum"
+          sha256sum -c "$archive.sha256sum"
+          tar -xzf "$archive"
+          mkdir -p "$RUNNER_TEMP/helm-bin"
+          install -m 0755 linux-amd64/helm "$RUNNER_TEMP/helm-bin/helm"
+          echo "$RUNNER_TEMP/helm-bin" >> "$GITHUB_PATH"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Live Kubernetes regression
+        run: bash .ci-reference/.github/scripts/live-smoke.sh "$RUNNER_TEMP/helmtrace"
+      - name: Check remaining vulnerabilities
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
           GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
           "$RUNNER_TEMP/bin/govulncheck" ./...
+      - name: Destroy ephemeral cluster
+        if: always()
+        run: |
+          if command -v kind >/dev/null; then kind delete cluster --name helmtrace-ci; fi
