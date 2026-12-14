@@ -65,7 +65,7 @@ jobs:
       - name: Scan and check against the security baseline
         run: |
           set -euo pipefail
-          GOBIN="$RUNNER_TEMP/helmtrace-security-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          GOBIN="$RUNNER_TEMP/helmtrace-security-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           status=0
           "$RUNNER_TEMP/helmtrace-security-bin/govulncheck" ./... > "$RUNNER_TEMP/govulncheck.txt" 2>&1 || status=$?
           cat "$RUNNER_TEMP/govulncheck.txt"
@@ -86,7 +86,8 @@ jobs:
           go install sigs.k8s.io/kind@v0.27.0
           dir=$(mktemp -d)
           cd "$dir"
-          archive=helm-v3.17.3-linux-amd64.tar.gz
+          # Keep the CLI aligned with the embedded Helm SDK pinned in go.mod.
+          archive=helm-v3.21.4-linux-amd64.tar.gz
           curl --retry 3 -fsSLO "https://get.helm.sh/$archive"
           curl --retry 3 -fsSLO "https://get.helm.sh/$archive.sha256sum"
           sha256sum -c "$archive.sha256sum"

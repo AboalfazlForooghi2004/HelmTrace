@@ -8,7 +8,7 @@ You don't need to be a Kubernetes expert to contribute. Bug reports, documentati
 
 ## Getting started
 
-You'll need Go 1.25 or later and Git. Fork [the upstream repository](https://github.com/hes4mak/HelmTrace) if you plan to submit a pull request, and clone your fork. To try the project locally, you can clone the upstream repository directly:
+You'll need Go 1.26.12 or later and Git. Fork [the upstream repository](https://github.com/hes4mak/HelmTrace) if you plan to submit a pull request, and clone your fork. To try the project locally, you can clone the upstream repository directly:
 
 ```bash
 git clone https://github.com/hes4mak/HelmTrace.git
