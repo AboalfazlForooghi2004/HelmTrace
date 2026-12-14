@@ -77,6 +77,12 @@ helmtrace compare ./my-chart --release my-app -n production
 
 No cluster access is attempted by a normal local scan. Live checks are explicit.
 
+### See it in action
+
+![HelmTrace detects replica drift in a live Kubernetes smoke test](docs/assets/helmtrace-demo.svg)
+
+*Selected lines from the [9 December 2026 live CI log](https://github.com/AboalfazlForooghi2004/HelmTrace/actions/runs/48248807687/job/148113816331). The test harness deliberately scaled the Deployment from one replica to two; HelmTrace detected the difference. This is a formatted excerpt, not a terminal screenshot.*
+
 ## Capabilities
 
 | Area | What HelmTrace checks |
@@ -134,19 +140,7 @@ Use a preinstalled Trivy binary with `--trivy-binary /path/to/trivy` if needed. 
 
 ## How it works
 
-```mermaid
-flowchart LR
-    C["Helm chart + values"] --> R["Local Helm renderer"]
-    R --> I["Manifest inventory"]
-    H["Installed Helm release"] --> I
-    K["Kubernetes API"] --> E["Live evidence"]
-    S["Socket observations"] --> E
-    I --> A["Analysis and correlation"]
-    E --> A
-    T["Optional Trivy scan"] --> A
-    A --> F["Findings + verification"]
-    F --> O["Terminal report + exit code"]
-```
+![HelmTrace architecture: input sources, analysis and evidence-based reports](docs/assets/helmtrace-architecture.svg)
 
 The selected command determines which inputs are used. Static scans use local manifests only unless live checks or additional evidence are explicitly requested.
 
