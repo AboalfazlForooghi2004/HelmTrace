@@ -9,7 +9,7 @@ HelmTrace is a Kubernetes assurance CLI that analyzes Helm charts, installed rel
 Install HelmTrace with:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hes4mak/HelmTrace/v0.1.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hes4mak/HelmTrace/main/install.sh | sh
 ```
 
 See [docs/installation/download-guide.md](docs/installation/download-guide.md) for custom install locations and building from source.
