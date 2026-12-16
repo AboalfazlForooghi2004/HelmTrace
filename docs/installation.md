@@ -1,38 +1,17 @@
 # Install and update HelmTrace
 
-HelmTrace is built from Go source. The upstream main branch currently requires Go 1.26.12 or newer. The CLI reports v0.1.0; this is not a claim that a GitHub Release or downloadable binary exists.
+The [download guide](installation/download-guide.md) covers the installer, custom directories and source builds. Both methods build HelmTrace locally with [Go 1.26.12 or later](https://go.dev/dl/).
 
-## Build from source
+- [Install with curl](installation/download-guide.md#install-with-curl)
+- [Choose a custom install location](installation/download-guide.md#choose-a-custom-install-location)
+- [Choose a source revision](installation/download-guide.md#choose-a-source-revision)
+- [Build from source](installation/download-guide.md#build-from-source)
 
-```bash
-git clone https://github.com/hes4mak/HelmTrace.git
-cd HelmTrace
-go build -trimpath -o helmtrace .
-./helmtrace version
-```
-
-Use a reviewed commit or tag when reproducibility is important. A Go module download may require network access during the build.
-
-## Install on Linux/macOS
+Verify that the installed CLI is on your `PATH`.
 
 ```bash
-mkdir -p "$HOME/.local/bin"
-install -m 755 ./helmtrace "$HOME/.local/bin/helmtrace"
-export PATH="$HOME/.local/bin:$PATH"
 helmtrace version
 ```
-
-Add the PATH entry to the appropriate shell startup configuration if necessary.
-
-## Installer script
-
-The repository includes a Bash installer that downloads an archive and builds the binary. Review the script before running it. Run from a clone of the repository:
-
-```bash
-HELMTRACE_REF=main INSTALL_DIR="$HOME/.local/bin" bash install.sh
-```
-
-Set `HELMTRACE_REF` to a reviewed branch or tag when needed. The script requires Bash, Go, curl and tar. Its default install directory is `/usr/bin`, so prefer an explicit user-local directory to avoid system changes.
 
 ## Shell completion
 
@@ -46,6 +25,6 @@ This opt-in command installs user-local completions and may update the shell sta
 
 ## Update or uninstall
 
-To update a source build, review new commits, update the clone and rebuild. To uninstall a user-local installation, remove the binary at `$HOME/.local/bin/helmtrace` and any shell completion configuration you installed.
+To update a script installation, rerun the installer with your chosen revision and destination. To update a source build, review new commits, update the clone and rebuild. To uninstall a user-local installation, delete the `helmtrace` binary from your install directory and remove any shell completion configuration you added.
 
 [Back to README](../README.md)

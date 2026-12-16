@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/github/license/hes4mak/HelmTrace)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/hes4mak/HelmTrace?style=flat&logo=github)](https://github.com/hes4mak/HelmTrace/stargazers)
 
-[Quickstart](#quickstart) · [Capabilities](#capabilities) · [How it works](#how-it-works) · [Documentation](#documentation) · [Contributing](#contributing)
+[Installation](#installation) · [Quickstart](#quickstart) · [Capabilities](#capabilities) · [How it works](#how-it-works) · [Documentation](#documentation) · [Contributing](#contributing)
 
 </div>
 
@@ -31,38 +31,34 @@ Those sources do not always agree.
 > [!NOTE]
 > HelmTrace is in active development (CLI version **v0.1.0**). It is designed to complement—not replace—network enforcement, admission policies, vulnerability scanners or runtime security agents.
 
+## Installation
+
+Install HelmTrace with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hes4mak/HelmTrace/main/install.sh | sh
+```
+
+See [docs/installation/download-guide.md](docs/installation/download-guide.md) for custom install locations and building from source.
+
+> [!TIP]
+> The [installer](install.sh) builds HelmTrace with [Go 1.26.12 or later](https://go.dev/dl/) and requires `curl` and `tar`. If your `sh` does not support `pipefail`, use `| bash`.
+
 ## Quickstart
-
-### Install from source
-
-Requires [Go 1.26.12 or later](https://go.dev/dl/) and Git. Local chart analysis does not require a cluster, kubeconfig, or an external Helm executable.
-
-```bash
-git clone https://github.com/hes4mak/HelmTrace.git
-cd HelmTrace
-go build -trimpath -o helmtrace .
-./helmtrace version
-```
-
-On Linux or macOS, optionally put the binary on your PATH:
-
-```bash
-mkdir -p "$HOME/.local/bin"
-install -m 755 ./helmtrace "$HOME/.local/bin/helmtrace"
-export PATH="$HOME/.local/bin:$PATH"
-```
 
 ### Run your first scan
 
-Try a chart included in the repository:
+Check your installation and use Git to download the sample chart. The scan runs locally without a cluster, kubeconfig or Helm executable.
 
 ```bash
-./helmtrace scan ./testdata/charts/gate2 --fail-on none
+helmtrace version
+git clone --depth 1 https://github.com/hes4mak/HelmTrace.git
+helmtrace scan ./HelmTrace/testdata/charts/gate2 --fail-on none
 ```
 
 The fixture deliberately contains configuration issues, including **HT-SVC-002** (a Service selector with no matching workload). HelmTrace reports findings, evidence and recommended actions. With the default severity threshold, this fixture exits with code 1.
 
-Once installed, use the commands below for your own charts and releases.
+Use the following commands for your own charts and releases.
 
 ```bash
 # Scan a local chart with production values
