@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -140,5 +141,23 @@ func TestPVCCoverageWarnsButNotesExternalClaimReference(t *testing.T) {
 	}
 	if !strings.Contains(f.Evidence, "externalPersistentVolumeClaimReferences=1") {
 		t.Fatalf("expected external claim count in evidence, got %q", f.Evidence)
+	}
+}
+
+func TestChartNameFromPathUsesMetadata(t *testing.T) {
+	dir := t.TempDir()
+	// Directory name differs from chart metadata name.
+	if err := os.MkdirAll(dir+"/renamed-dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/renamed-dir/Chart.yaml", []byte("apiVersion: v2\nname: canonical-name\nversion: 1.0.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := chartNameFromPath(dir + "/renamed-dir"); got != "canonical-name" {
+		t.Fatalf("expected metadata name, got %q", got)
+	}
+	// Fallback when metadata cannot be loaded.
+	if got := chartNameFromPath("chart"); got != "chart" {
+		t.Fatalf("expected fallback name, got %q", got)
 	}
 }

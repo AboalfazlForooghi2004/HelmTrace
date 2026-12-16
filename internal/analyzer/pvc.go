@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/helmtrace/helmtrace/internal/findings"
+
+	"helm.sh/helm/v3/pkg/chart/loader"
 )
 
 // PVCCoverageAnalyzer emits an informational warning when a rendered chart
@@ -80,17 +82,7 @@ func (a *PVCCoverageAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 		}}, nil
 	}
 
-	chartName := filepath.Base(filepath.Clean(input.ChartPath))
-	// A packaged chart is named after its archive (podinfo-7.0.0.tgz).
-	for _, ext := range []string{".tgz", ".tar.gz"} {
-		if strings.HasSuffix(strings.ToLower(chartName), ext) {
-			chartName = chartName[:len(chartName)-len(ext)]
-			break
-		}
-	}
-	if chartName == "." || chartName == string(filepath.Separator) || chartName == "" {
-		chartName = "chart"
-	}
+	chartName := chartNameFromPath(input.ChartPath)
 	evidence := fmt.Sprintf("chart=%s workloadPods=%d pvcResources=0 volumeClaimTemplates=0", chartName, workloadPods)
 	if externalClaims > 0 {
 		evidence += fmt.Sprintf(" externalPersistentVolumeClaimReferences=%d", externalClaims)
@@ -161,4 +153,30 @@ func indirectVolumeClaims(podSpec map[string]any) (bool, int) {
 		}
 	}
 	return count > 0, count
+}
+
+// chartNameFromPath returns the canonical chart name for a chart path. It prefers
+// the name declared in the chart metadata (Chart.yaml) so packaged archives and
+// unpacked directories that describe the same chart produce the same identifier.
+// When the metadata cannot be loaded (for example in unit tests using synthetic
+// paths), it falls back to the previous path-based derivation.
+func chartNameFromPath(chartPath string) string {
+	cleaned := filepath.Base(filepath.Clean(chartPath))
+	name := cleaned
+	for _, ext := range []string{".tgz", ".tar.gz"} {
+		if strings.HasSuffix(strings.ToLower(name), ext) {
+			name = name[:len(name)-len(ext)]
+			break
+		}
+	}
+	if name == "." || name == string(filepath.Separator) || name == "" {
+		name = "chart"
+	}
+	if strings.TrimSpace(chartPath) == "" {
+		return name
+	}
+	if loaded, err := loader.Load(chartPath); err == nil && loaded != nil && loaded.Metadata != nil && strings.TrimSpace(loaded.Metadata.Name) != "" {
+		return loaded.Metadata.Name
+	}
+	return name
 }
