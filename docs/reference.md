@@ -41,6 +41,10 @@ What is included in static analysis:
 - **CRDs**: resources stored in the root chart's and subcharts' `crds/` directories are included, equivalent to `helm template --include-crds`. They are parsed and analyzed like any other manifest (for example, cluster-scoped namespace handling and RBAC/image/DNS-free static checks) without a cluster connection.
 - **Subcharts**: hooks and CRDs from bundled dependencies under `charts/` are included with their source paths preserved.
 
+Kubernetes version:
+- Charts are rendered for the Kubernetes version that matches the linked client-go library (shown as the default in `helmtrace scan --help`). This version is used for `.Capabilities.KubeVersion` and for the chart's `kubeVersion` constraint.
+- Use `--kube-version` (for example `--kube-version 1.29.0`) on `scan`, `analyze` and `compare` to render for your target cluster, like `helm template --kube-version`.
+
 Rendering guarantees:
 - Hooks are **never executed**. The renderer uses `ClientOnly`, `DryRun`, and `DisableHooks`, and Helm returns rendered hook objects without running them.
 - CRDs are **never installed or applied**. `ClientOnly` skips Helm's CRD installation path; CRDs are only rendered into the inventory.
