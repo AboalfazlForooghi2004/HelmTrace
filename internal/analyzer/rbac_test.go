@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/helmtrace/helmtrace/internal/collector/manifest"
@@ -41,6 +42,27 @@ func TestRBACAnalyzer_ExecAndEscalation(t *testing.T) {
 	fnds, _, _ := NewRBACAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{role}}})
 	if !hasRule(fnds, "HT-RBAC-003") {
 		t.Fatalf("expected HT-RBAC-003, got %+v", fnds)
+	}
+}
+
+func TestRBACAnalyzer_NodesProxy(t *testing.T) {
+	for _, verb := range []string{"get", "create", "*"} {
+		role := rbacResource("ClusterRole", "", "kubelet-proxy", map[string]any{
+			"rules": []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"nodes/proxy"}, "verbs": []any{verb}}},
+		})
+		fnds, _, _ := NewRBACAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{role}}})
+		f := findRule(fnds, "HT-RBAC-003")
+		if f == nil || !strings.Contains(f.Evidence, "resource:nodes/proxy") {
+			t.Fatalf("expected HT-RBAC-003 for nodes/proxy verb=%s, got %+v", verb, fnds)
+		}
+	}
+	// Reading node objects alone is not kubelet API access.
+	role := rbacResource("ClusterRole", "", "nodes-read", map[string]any{
+		"rules": []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"nodes"}, "verbs": []any{"get", "list"}}},
+	})
+	fnds, _, _ := NewRBACAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{role}}})
+	if hasRule(fnds, "HT-RBAC-003") {
+		t.Fatalf("get/list on nodes must not be reported as nodes/proxy access: %+v", fnds)
 	}
 }
 

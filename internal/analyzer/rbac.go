@@ -203,7 +203,10 @@ func dangerousRBACGrants(resources, verbs []string) []string {
 			out = append(out, "verb:"+verb)
 		}
 	}
-	for _, res := range []string{"pods/exec", "pods/attach", "pods/portforward", "serviceaccounts/token", "certificatesigningrequests"} {
+	// nodes/proxy reaches the kubelet API: GET maps to the get verb and POST
+	// (for example /exec and /run) to create, so either allows running
+	// commands in any Pod on the node without pods/exec permission.
+	for _, res := range []string{"pods/exec", "pods/attach", "pods/portforward", "serviceaccounts/token", "certificatesigningrequests", "nodes/proxy"} {
 		if containsString(resources, res) && (verbSet["create"] || verbSet["*"] || verbSet["get"]) {
 			out = append(out, "resource:"+res)
 		}
