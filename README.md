@@ -182,7 +182,16 @@ The default threshold is `medium`. Set `--fail-on` to `critical`, `high`, `mediu
 | `3` | Operational error. |
 | `4` | Required checks failed or are incomplete. |
 
-`--fail-on none` does not suppress incomplete required checks. Use `--verbose` for check details, `--compact` for compact text and `--no-color` for plain output. JSON and SARIF export are not implemented yet.
+`--fail-on none` does not suppress incomplete required checks. Use `--verbose` for check details, `--compact` for compact text and `--no-color` for plain output.
+
+For CI and other tools, `--output json` writes one JSON document to stdout. Warnings and prompts stay on stderr, and exit codes are unchanged:
+
+```bash
+helmtrace scan ./charts/my-app -o json > helmtrace.json
+jq '.summary' helmtrace.json
+```
+
+SARIF export is not implemented yet.
 
 ## Documentation
 

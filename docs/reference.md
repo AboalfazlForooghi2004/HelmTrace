@@ -163,7 +163,33 @@ Runtime evidence has no effect on image scanning, and an unavailable or malforme
 | `helmtrace doctor` | Environment/integration diagnostics (Go/Helm versions, kube context/server, optional Trivy availability and local DB/cache presence, disabled native helper-Pod status, native Kubernetes security control catalog) | `--context`, `--kubeconfig`, `--trivy-binary` |
 | `helmtrace version` | Print version | - |
 
-Global flags: `--no-color`, `--compact`, `--verbose`.
+Global flags: `--no-color`, `--compact`, `--verbose`, `--output` (`-o`).
+
+### JSON output
+
+`--output json` (on `scan`, `analyze` and `compare`) writes one JSON document to stdout. Warnings, Trivy prompts and errors stay on stderr, so stdout can be piped directly to a file or `jq`. Exit codes are the same as for text output. `--no-color`, `--compact` and `--verbose` do not affect JSON.
+
+```json
+{
+  "schemaVersion": 1,
+  "toolVersion": "v0.1.0",
+  "generatedAt": "2026-12-16T13:00:00Z",
+  "target": {"chartPath": "./my-chart", "chartVersion": "0.1.0", "namespace": "default", "mode": "scan"},
+  "summary": {
+    "result": "findings",
+    "total": 17,
+    "bySeverity": {"Critical": 1, "High": 3, "Medium": 6, "Low": 6, "Info": 1},
+    "byCategory": {"SECURITY": 8, "MISCONFIG": 4}
+  },
+  "findings": [{"ruleId": "HT-SEC-001", "severity": "Critical", "verificationStatus": "Confirmed", "...": "..."}],
+  "checks": [{"name": "helm-render", "status": "completed", "...": "..."}]
+}
+```
+
+- `summary.result` is `incomplete`, `findings` or `clean`, the same as the `result=` line of `--compact` output.
+- `findings` and `checks` are always arrays, and `summary.bySeverity` always contains all five severities.
+- Finding and check fields use the names shown above; see `internal/findings/finding.go` for the full model.
+- `schemaVersion` increases only when a field is removed or changes meaning. New fields can be added without a version change.
 
 The full report starts with a severity summary and finding counts by category, then renders findings as an aligned `SEVERITY | ID | CATEGORY | RESOURCE | TITLE` table. Resource values use the compact `Kind/name` form, with the namespace kept in the detailed section to reduce wrapping. A detailed section after the table keeps description, resource/namespace, evidence, evidence source, verification method/status, confidence, scanner source, rule ID, recommendation, and related findings. Long values wrap rather than truncate; when a terminal is too narrow for the table, findings switch to a stacked layout. By default, check status is a compact completed/skipped/failed summary with actionable skipped-check reasons; `--verbose` prints the full per-check detail. `--compact` emits one machine-readable line per finding and check instead.
 
@@ -277,7 +303,7 @@ Integration tests use local fixture charts under `testdata/charts`; they do not 
 - **Selector/EndpointSlice**: live analysis is conservative; unresolved targetRefs, unknown readiness, selectorless/manual endpoints, and missing labels may be reported as inconclusive/inferred.
 - **Release ownership**: live drift/release filtering uses strong ownership metadata where available; resources without reliable ownership evidence are handled conservatively and are not claimed as confirmed release drift.
 - **HPA-aware replica drift**: replica drift is suppressed only when a collected `HorizontalPodAutoscaler` has a `scaleTargetRef` matching the workload's namespace, API group, kind, and name. External autoscalers not represented by an HPA are not detected, so their replica differences may still be reported. If HPA collection is unavailable or incomplete, HelmTrace does not assume a workload is HPA-managed.
-- **Output formats**: terminal only. JSON/SARIF not implemented. The findings table wraps long values without truncation; terminals narrower than the five-column table use a stacked layout instead.
+- **Output formats**: terminal text and JSON (`--output json`). SARIF is not implemented. The findings table wraps long values without truncation; terminals narrower than the five-column table use a stacked layout instead.
 - **Progress indicators**: none. Output is written once when analysis finishes, so piped output is never interleaved with progress updates.
 
 ## Safety
