@@ -28,8 +28,17 @@ function assess(report,status,baseline) {
   const keys=items.map(i=>`${i.id}\t${i.component}`);
   const known=new Set(baseline);
   if(![0,3].includes(status)) throw Error(`Scanner failed with exit code ${status}`);
-  if(status===0 && (items.length || totals.some(n=>n>0))) throw Error("Unexpected findings in successful scan");
-  if(status===3 && (totals.length!==1 || totals[0]!==items.length || !items.length || new Set(keys).size!==keys.length)) throw Error("Unexpected or incomplete vulnerability report");
+  // The pinned scanner can also report zero called vulnerabilities when
+  // it found advisories in dependencies that the code does not call.
+  const clean = report.trim() === 'No vulnerabilities found.';
+  const zeroCalled = /^Your code is affected by 0 vulnerabilities\.\r?$/m.test(report);
+  if (status === 0) {
+    if (items.length || !(clean || (zeroCalled && totals.length === 1))) {
+      throw Error("Unexpected or incomplete successful scan report");
+    }
+  } else if (totals.length !== 1 || totals[0] !== items.length || !items.length || new Set(keys).size !== keys.length) {
+    throw Error("Unexpected or incomplete vulnerability report");
+  }
   const observed=new Set(keys);
   return {known:keys.filter(k=>known.has(k)),fresh:keys.filter(k=>!known.has(k)),absent:baseline.filter(k=>!observed.has(k))};
 }
@@ -41,6 +50,11 @@ if (process.argv[2] === '--self-test') {
   assert.equal(assess(report, 3, []).fresh.length, 1);
   assert.equal(assess(report, 3, ['GO-2025-9999\texample.org/lib@v0.9.0']).fresh.length, 1);
   assert.equal(assess('No vulnerabilities found.', 0, [key]).absent.length, 1);
+  const zero = 'Your code is affected by 0 vulnerabilities.';
+  assert.equal(assess('=== Symbol Results ===\r\n' + zero + '\r\nThis scan also found 1 vulnerability in a module.', 0, []).fresh.length, 0);
+  for (const invalid of ['', '  ', 'invalid', '=== Symbol Results ===', 'Your code is affected by 0 vulnerabilities', zero + '\n' + zero, zero + '\n' + report]) {
+    assert.throws(() => assess(invalid, 0, []));
+  }
   assert.throws(() => assess('invalid', 3, []));
   assert.throws(() => assess('', 1, []));
   assert.throws(() => assess(report, 0, []));
@@ -58,6 +72,7 @@ if (process.argv[2] === '--self-test') {
     const [, , reportPath, statusText, baselinePath] = process.argv;
     const baseline = fs.readFileSync(baselinePath, 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#'));
     if (new Set(baseline).size !== baseline.length || baseline.some(l => !/^GO-\d{4}-\d+\t\S+@\S+$/.test(l))) throw Error('Invalid baseline');
+    if (!statusText || !/^[0-9]+$/.test(statusText)) throw Error('Invalid scanner exit code');
     const result = assess(fs.readFileSync(reportPath, 'utf8'), Number(statusText), baseline);
     const summary = [
       '## Go vulnerability scan',
