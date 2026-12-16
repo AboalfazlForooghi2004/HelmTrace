@@ -126,6 +126,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 	root.PersistentFlags().BoolVar(&noColor, "no-color", false, "Disable colored output")
 	root.PersistentFlags().BoolVar(&compact, "compact", false, "Use compact output")
 	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "Show detailed per-check status")
+	root.PersistentFlags().StringP("output", "o", outputText, "Report format for scan, analyze and compare: text or json (json goes to stdout; warnings and prompts stay on stderr)")
 
 	// HelmTrace provides its own completion command, which includes automatic
 	// installation and a curated command order.

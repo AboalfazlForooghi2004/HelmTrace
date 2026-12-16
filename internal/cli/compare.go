@@ -38,6 +38,10 @@ func newCompareCommand(opts Options) *cobra.Command {
 			if perr != nil {
 				return &exitError{code: ExitUsage, err: perr}
 			}
+			format, ferr := outputFormat(cmd)
+			if ferr != nil {
+				return &exitError{code: ExitUsage, err: ferr}
+			}
 			chartPath := args[0]
 
 			result := findings.AnalysisResult{
@@ -179,7 +183,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 			result.Checks = dropSupersededStaticChecks(result.Checks)
 			result.Findings = analyzer.CorrelateLiveEvidence(result.Findings, liveAllResources, result.Target.Namespace)
 			result.Findings = normalizeFindings(result.Findings)
-			rep := report.NewTerminalReporter(report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
+			rep := newReporter(format, report.TerminalOptions{NoColor: noColor, Compact: compact, Verbose: verbose})
 			if err := rep.Render(cmd.OutOrStdout(), result); err != nil {
 				return &exitError{code: ExitOperational, err: fmt.Errorf("render report: %w", err)}
 			}
