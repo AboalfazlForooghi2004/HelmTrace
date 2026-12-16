@@ -15,7 +15,7 @@ func TestKubeVersionFromClientGo(t *testing.T) {
 		"v0.x.1":                             "",
 		"(devel)":                            "",
 		"":                                   "",
-		"v0.0.0-20260101000000-abcdefabcdef": "v1.0.0",
+		"v0.0.0-20260101000000-abcdefabcdef": "",
 	}
 	for in, want := range cases {
 		if got := kubeVersionFromClientGo(in); got != want {

@@ -41,7 +41,9 @@ func DefaultKubeVersion() string {
 // version does not have the expected v0.<minor>.<patch> form.
 func kubeVersionFromClientGo(v string) string {
 	parts := strings.SplitN(strings.TrimPrefix(v, "v"), ".", 3)
-	if len(parts) < 2 || parts[0] != "0" || parts[1] == "" {
+	// Minor 0 is a pseudo-version (v0.0.0-<date>-<commit>, for example from a
+	// replace directive), not a Kubernetes release: use the fallback instead.
+	if len(parts) < 2 || parts[0] != "0" || parts[1] == "" || parts[1] == "0" {
 		return ""
 	}
 	for _, r := range parts[1] {
