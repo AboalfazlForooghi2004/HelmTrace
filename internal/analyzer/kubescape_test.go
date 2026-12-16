@@ -99,6 +99,47 @@ func TestKubescapeLiveAnalyzerUsesKubernetesAPIVerification(t *testing.T) {
 	assertCheckStatus(t, cs, "kubescape-controls-live", findings.CheckCompleted)
 }
 
+func TestKubescapeLiveAnalyzerFailedWorkloadCollectionIsNotCompleted(t *testing.T) {
+	r := kubescapeInsecureDeployment()
+	fs, cs, err := NewKubescapeLiveAnalyzer().Analyze(context.Background(), Input{
+		Namespace:     "ns",
+		LiveInventory: &manifest.Inventory{Resources: []manifest.Resource{r}},
+		LiveChecks: []findings.CheckResult{
+			{Name: "kubernetes-api-deployments", Status: findings.CheckCompleted},
+			{Name: "kubernetes-api-statefulsets", Status: findings.CheckFailed},
+			{Name: "kubernetes-api-cronjobs", Status: findings.CheckSkipped},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if findRule(fs, "KS-C-0017") == nil {
+		t.Fatalf("findings from collected workloads must be kept, got %+v", fs)
+	}
+	assertCheckStatus(t, cs, "kubescape-controls-live", findings.CheckSkipped)
+	for _, c := range cs {
+		if c.Name == "kubescape-controls-live" &&
+			(!strings.Contains(c.Reason, "StatefulSet=failed") || !strings.Contains(c.Reason, "CronJob=skipped")) {
+			t.Fatalf("reason should name the incomplete kinds: %q", c.Reason)
+		}
+	}
+}
+
+func TestKubescapeLiveAnalyzerAllCollectionsCompleted(t *testing.T) {
+	_, cs, err := NewKubescapeLiveAnalyzer().Analyze(context.Background(), Input{
+		Namespace:     "ns",
+		LiveInventory: &manifest.Inventory{Resources: []manifest.Resource{kubescapeInsecureDeployment()}},
+		LiveChecks: []findings.CheckResult{
+			{Name: "kubernetes-api-pods", Status: findings.CheckCompleted},
+			{Name: "kubernetes-api-deployments", Status: findings.CheckCompleted},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertCheckStatus(t, cs, "kubescape-controls-live", findings.CheckCompleted)
+}
+
 func TestKubescapeLiveAnalyzerWithoutInventoryIsNotApplicable(t *testing.T) {
 	_, cs, err := NewKubescapeLiveAnalyzer().Analyze(context.Background(), Input{})
 	if err != nil {

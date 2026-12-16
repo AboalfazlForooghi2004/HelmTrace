@@ -116,7 +116,41 @@ func (a *KubescapeLiveAnalyzer) Analyze(_ context.Context, input Input) ([]findi
 			Reason: "no live inventory collected; live Kubescape-compatible controls were not evaluated",
 		}}, nil
 	}
-	return analyzeKubescapeInventory(a.Name(), input.LiveInventory, input.Namespace, findings.VerificationKubernetesAPI, "kubernetes-api", "live Kubernetes")
+	fs, cs, err := analyzeKubescapeInventory(a.Name(), input.LiveInventory, input.Namespace, findings.VerificationKubernetesAPI, "kubernetes-api", "live Kubernetes")
+	if err != nil {
+		return fs, cs, err
+	}
+	// A workload kind whose list call failed or was skipped (for example, the
+	// identity cannot list Deployments) contributes no workloads. Reporting the
+	// check as completed would present an unevaluated kind as clean, so keep
+	// the findings that were produced and mark the check incomplete.
+	if incomplete := incompleteLiveCollections(input.LiveChecks, kubescapeLiveWorkloadKinds); len(incomplete) > 0 {
+		for i := range cs {
+			if cs[i].Name == a.Name() && cs[i].Status == findings.CheckCompleted {
+				cs[i].Status = findings.CheckSkipped
+				cs[i].Reason = fmt.Sprintf("live Kubescape-compatible controls incomplete: collection not completed for %s; %s", strings.Join(incomplete, ", "), cs[i].Reason)
+			}
+		}
+	}
+	return fs, cs, nil
+}
+
+// kubescapeLiveWorkloadKinds are the live kinds whose Pod templates the
+// Kubescape-compatible controls evaluate.
+var kubescapeLiveWorkloadKinds = []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"}
+
+// incompleteLiveCollections lists "<kind>=<status>" for each kind whose live
+// collection check was recorded with a status other than completed. Kinds with
+// no recorded collection check are not reported.
+func incompleteLiveCollections(checks []findings.CheckResult, kinds []string) []string {
+	var out []string
+	for _, kind := range kinds {
+		status, known := collectionStatusForKind(checks, kind)
+		if known && status != findings.CheckCompleted {
+			out = append(out, fmt.Sprintf("%s=%s", kind, status))
+		}
+	}
+	return out
 }
 
 func analyzeKubescapeInventory(checkName string, inv *manifest.Inventory, defaultNS string, method findings.VerificationMethod, evidenceType, sourceLabel string) ([]findings.Finding, []findings.CheckResult, error) {
