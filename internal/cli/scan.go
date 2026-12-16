@@ -27,6 +27,7 @@ func newScanCommand(opts Options) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			valuesFiles, _ := cmd.Flags().GetStringArray("values")
 			setValues, _ := cmd.Flags().GetStringArray("set")
+			kubeVersion, _ := cmd.Flags().GetString("kube-version")
 			noColor, _ := cmd.Flags().GetBool("no-color")
 			compact, _ := cmd.Flags().GetBool("compact")
 			verbose, _ := cmd.Flags().GetBool("verbose")
@@ -43,7 +44,7 @@ func newScanCommand(opts Options) *cobra.Command {
 			}
 
 			r := helm.NewRenderer()
-			renderRes, inv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: args[0], Namespace: namespace, ValuesFiles: valuesFiles, SetValues: setValues})
+			renderRes, inv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: args[0], Namespace: namespace, ValuesFiles: valuesFiles, SetValues: setValues, KubeVersion: kubeVersion})
 			if err != nil {
 				return &exitError{code: ExitOperational, err: err}
 			}
@@ -181,6 +182,7 @@ func newScanCommand(opts Options) *cobra.Command {
 	}
 	cmd.Flags().StringArrayP("values", "f", nil, "Specify values files")
 	cmd.Flags().StringArray("set", nil, "Set values on the command line")
+	cmd.Flags().String("kube-version", "", "Kubernetes version used for chart rendering and kubeVersion checks, like helm template --kube-version (default: "+helm.DefaultKubeVersion()+")")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Namespace for rendering")
 	cmd.Flags().String("fail-on", "medium", "Minimum severity that causes exit code 1 (critical, high, medium, low, info, none)")
 	cmd.Flags().BoolVar(&imageScan, "image-scan", false, "Discover container images in rendered manifests and scan them with Trivy")

@@ -32,6 +32,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 			verbose, _ := cmd.Flags().GetBool("verbose")
 			valuesFiles, _ := cmd.Flags().GetStringArray("values")
 			setValues, _ := cmd.Flags().GetStringArray("set")
+			kubeVersion, _ := cmd.Flags().GetString("kube-version")
 			failOn, _ := cmd.Flags().GetString("fail-on")
 			threshold, perr := ParseFailOn(failOn)
 			if perr != nil {
@@ -47,7 +48,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 
 			// Render chart
 			r := helm.NewRenderer()
-			renderRes, renderedInv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: chartPath, Namespace: namespace, ReleaseName: release, ValuesFiles: valuesFiles, SetValues: setValues})
+			renderRes, renderedInv, warnings, err := r.RenderAndInventory(helm.RenderOptions{ChartPath: chartPath, Namespace: namespace, ReleaseName: release, ValuesFiles: valuesFiles, SetValues: setValues, KubeVersion: kubeVersion})
 			if err != nil {
 				return &exitError{code: ExitOperational, err: err}
 			}
@@ -196,6 +197,7 @@ func newCompareCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	cmd.Flags().StringArrayP("values", "f", nil, "Specify values files for chart rendering")
 	cmd.Flags().StringArray("set", nil, "Set values for chart rendering")
+	cmd.Flags().String("kube-version", "", "Kubernetes version used for chart rendering and kubeVersion checks, like helm template --kube-version (default: "+helm.DefaultKubeVersion()+")")
 	addRuntimeFlags(cmd)
 	return cmd
 }

@@ -21,6 +21,10 @@ type RenderOptions struct {
 	ReleaseName string
 	ValuesFiles []string
 	SetValues   []string
+	// KubeVersion is the Kubernetes version used for .Capabilities.KubeVersion
+	// and the chart's kubeVersion constraint, like `helm template --kube-version`.
+	// Empty means DefaultKubeVersion().
+	KubeVersion string
 }
 
 // RenderedFile represents a rendered template output.
@@ -83,6 +87,10 @@ func (r *Renderer) Render(opts RenderOptions) (*RenderResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	kubeVersion, err := resolveKubeVersion(opts.KubeVersion)
+	if err != nil {
+		return nil, err
+	}
 
 	chart, err := loader.Load(chartPath)
 	if err != nil {
@@ -107,6 +115,7 @@ func (r *Renderer) Render(opts RenderOptions) (*RenderResult, error) {
 	client.Namespace = namespace
 	client.Replace = true
 	client.ClientOnly = true
+	client.KubeVersion = kubeVersion
 	// Include CRDs from the chart and its subcharts' crds/ directories, matching
 	// `helm template --include-crds`. ClientOnly keeps this to rendering only:
 	// CRDs are never installed or applied.
