@@ -197,6 +197,25 @@ func TestSecurityAnalyzer_AddAllCapabilityIsDangerous(t *testing.T) {
 	}
 }
 
+func TestSecurityAnalyzer_CapabilityPrefixAndCaseAreNormalized(t *testing.T) {
+	for _, capName := range []string{"CAP_SYS_ADMIN", "cap_sys_admin", " sys_admin "} {
+		r := deployWithSC("dep", "ns", map[string]any{"capabilities": map[string]any{"add": []any{capName}}})
+		fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+		f := findRule(fnds, "HT-SEC-009")
+		if f == nil {
+			t.Fatalf("expected HT-SEC-009 for capabilities.add=%q, got %+v", capName, fnds)
+		}
+		if !strings.Contains(f.Evidence, "includes SYS_ADMIN") {
+			t.Fatalf("evidence should name the normalized capability for %q: %s", capName, f.Evidence)
+		}
+	}
+	r := deployWithSC("dep", "ns", map[string]any{"capabilities": map[string]any{"add": []any{"CAP_CHOWN"}}})
+	fnds, _, _ := NewCoreSecurityAnalyzer().Analyze(context.Background(), Input{Namespace: "ns", Inventory: &manifest.Inventory{Resources: []manifest.Resource{r}}})
+	if hasRule(fnds, "HT-SEC-009") {
+		t.Fatalf("CAP_CHOWN is not in the dangerous list: %+v", fnds)
+	}
+}
+
 func TestSecurityAnalyzer_ResourceLimitFindingDescribesMissingFields(t *testing.T) {
 	r := deployWithPodSpec("dep", "ns", map[string]any{"containers": []any{map[string]any{
 		"name": "app", "image": "nginx",

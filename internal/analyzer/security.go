@@ -121,7 +121,7 @@ func analyzeContainerSecurity(r manifest.Resource, c containerSpec, podSpec map[
 	if caps, ok := sc["capabilities"].(map[string]any); ok {
 		if add, ok := caps["add"].([]any); ok {
 			for _, cap := range add {
-				capS := strings.ToUpper(stringValue(cap))
+				capS := normalizeCapability(stringValue(cap))
 				if isDangerousCapability(capS) {
 					out = append(out, makeFinding("HT-SEC-009", "Dangerous Linux capability added", findings.SeverityHigh, r, c.Name, "Container adds a dangerous Linux capability.", fmt.Sprintf("container=%s securityContext.capabilities.add includes %s", c.Name, capS), "Remove dangerous capabilities; grant only minimal required capabilities."))
 				}
@@ -295,8 +295,17 @@ func boolTrue(v any) bool {
 	return ok && b
 }
 
+// normalizeCapability returns the capability name in the form Kubernetes
+// documents (SYS_ADMIN). Container runtimes such as containerd add the CAP_
+// prefix only when it is missing, so CAP_SYS_ADMIN grants the same capability
+// as SYS_ADMIN and must be matched the same way. Matching was already
+// case-insensitive.
+func normalizeCapability(cap string) string {
+	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(cap)), "CAP_")
+}
+
 func isDangerousCapability(cap string) bool {
-	switch strings.ToUpper(strings.TrimSpace(cap)) {
+	switch normalizeCapability(cap) {
 	case "ALL", "SYS_ADMIN", "NET_ADMIN", "NET_RAW", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "DAC_OVERRIDE", "SETUID", "SETGID", "BPF", "PERFMON":
 		return true
 	default:
