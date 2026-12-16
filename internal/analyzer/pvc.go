@@ -81,6 +81,13 @@ func (a *PVCCoverageAnalyzer) Analyze(_ context.Context, input Input) ([]finding
 	}
 
 	chartName := filepath.Base(filepath.Clean(input.ChartPath))
+	// A packaged chart is named after its archive (podinfo-7.0.0.tgz).
+	for _, ext := range []string{".tgz", ".tar.gz"} {
+		if strings.HasSuffix(strings.ToLower(chartName), ext) {
+			chartName = chartName[:len(chartName)-len(ext)]
+			break
+		}
+	}
 	if chartName == "." || chartName == string(filepath.Separator) || chartName == "" {
 		chartName = "chart"
 	}

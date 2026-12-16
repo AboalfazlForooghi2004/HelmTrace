@@ -67,11 +67,16 @@ func (r *Renderer) Render(opts RenderOptions) (*RenderResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("chart path: %w", err)
 	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("chart path must be a directory: %s", chartPath)
-	}
-	if _, err := os.Stat(filepath.Join(chartPath, "Chart.yaml")); err != nil {
-		return nil, fmt.Errorf("chart is missing Chart.yaml: %w", err)
+	switch {
+	case info.IsDir():
+		if _, err := os.Stat(filepath.Join(chartPath, "Chart.yaml")); err != nil {
+			return nil, fmt.Errorf("chart is missing Chart.yaml: %w", err)
+		}
+	case info.Mode().IsRegular() && IsChartArchive(chartPath):
+		// A packaged chart from `helm package` or `helm pull`. The Helm loader
+		// reads it in memory; nothing is extracted to disk.
+	default:
+		return nil, fmt.Errorf("chart path must be a chart directory or a packaged chart (.tgz): %s", chartPath)
 	}
 
 	namespace := opts.Namespace
@@ -167,6 +172,12 @@ func (r *Renderer) Render(opts RenderOptions) (*RenderResult, error) {
 		ReleaseName:  releaseName,
 		Files:        files,
 	}, nil
+}
+
+// IsChartArchive reports whether path names a packaged chart archive.
+func IsChartArchive(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".tar.gz")
 }
 
 func validateValuesFiles(paths []string) ([]string, error) {

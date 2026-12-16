@@ -21,6 +21,7 @@ helmtrace scan ./my-chart
 helmtrace scan ./my-chart -f values-prod.yaml
 helmtrace scan ./my-chart -f values.yaml -f values-prod.yaml --set replicaCount=3
 helmtrace scan ./my-chart -n production --image-scan
+helmtrace scan ./my-chart-1.2.3.tgz          # packaged chart from helm package / helm pull
 ```
 
 Local-mode guarantees:
@@ -50,6 +51,7 @@ Rendering guarantees:
 - CRDs are **never installed or applied**. `ClientOnly` skips Helm's CRD installation path; CRDs are only rendered into the inventory.
 - No Kubernetes client, kubeconfig, or API server is used for a local render.
 - No external `helm` binary is required.
+- A packaged chart (`.tgz` / `.tar.gz`, as produced by `helm package` or `helm pull`) is read in memory by the Helm loader; nothing is extracted to disk.
 
 Deduplication:
 - Combining normal manifests, hooks, and CRDs de-duplicates resources by `apiVersion/kind/namespace/name`. Normal manifests take precedence, then hooks, then CRDs. Each skipped duplicate produces an explicit warning instead of a second copy of the resource or duplicate findings.
