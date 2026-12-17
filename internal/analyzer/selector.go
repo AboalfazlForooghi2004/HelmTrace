@@ -188,21 +188,7 @@ func workloadRefs(workloads []podTemplate) []string {
 }
 
 func selectorsOverlap(a, b map[string]string) bool {
-	aSubsetB := true
-	for k, v := range a {
-		if b[k] != v {
-			aSubsetB = false
-			break
-		}
-	}
-	bSubsetA := true
-	for k, v := range b {
-		if a[k] != v {
-			bSubsetA = false
-			break
-		}
-	}
-	return aSubsetB || bSubsetA
+	return labelsContain(b, a) || labelsContain(a, b)
 }
 
 func selectorsIntersect(a, b map[string]string) bool {

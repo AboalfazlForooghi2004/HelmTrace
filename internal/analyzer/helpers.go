@@ -203,11 +203,13 @@ func formatSelector(selector map[string]string) string {
 }
 
 func selectorMatches(selector, labels map[string]string) bool {
-	if len(selector) == 0 {
-		return false
-	}
-	for k, v := range selector {
-		if labels[k] != v {
+	return len(selector) > 0 && labelsContain(labels, selector)
+}
+
+// An empty label value still requires the key to be present.
+func labelsContain(labels, required map[string]string) bool {
+	for k, v := range required {
+		if got, exists := labels[k]; !exists || got != v {
 			return false
 		}
 	}
@@ -247,10 +249,8 @@ func selectorMatchesSpec(selector map[string]any, labels map[string]string) (boo
 	if len(matchLabels) == 0 && len(exprs) == 0 {
 		return false, true
 	}
-	for k, v := range matchLabels {
-		if labels[k] != v {
-			return false, true
-		}
+	if !labelsContain(labels, matchLabels) {
+		return false, true
 	}
 	for _, e := range exprs {
 		em, ok := e.(map[string]any)
