@@ -16,13 +16,24 @@ snapshot() {
 }
 snapshot > "$work/before.json"
 "$bin" analyze --release smoke -n "$ns" --context "$context" --fail-on none --no-color | tee "$work/analyze.txt"
-"$bin" compare "$chart" --release smoke -n "$ns" --context "$context" --fail-on none --no-color | tee "$work/compare.txt"
+compare_release() {
+  "$bin" compare "$chart" --release smoke -n "$ns" --context "$context" --fail-on none -o json | tee "$1"
+}
+compare_release "$work/compare.json"
+jq -e 'all(.findings[]; .ruleId != "HT-DRIFT-003")' "$work/compare.json" > /dev/null
 snapshot > "$work/after.json"
 diff -u "$work/before.json" "$work/after.json"
 # Introduce deliberate drift using the test harness, not HelmTrace.
 kubectl --context "$context" -n "$ns" scale deployment/smoke-app --replicas=2
 kubectl --context "$context" -n "$ns" rollout status deployment/smoke-app --timeout=120s
-"$bin" compare "$chart" --release smoke -n "$ns" --context "$context" --fail-on none --no-color | tee "$work/drift.txt"
-grep -q 'HT-DRIFT-003' "$work/drift.txt"
+compare_release "$work/drift.json"
+jq -e --arg ns "$ns" '
+  any(.findings[];
+    .ruleId == "HT-DRIFT-003" and
+    .resource.kind == "Deployment" and
+    .resource.namespace == $ns and
+    .resource.name == "smoke-app" and
+    (.evidence | test("spec[.]replicas rendered=1 live=2(;|$)"))
+  )' "$work/drift.json" > /dev/null
 # Resource specs are unchanged by default analyze/compare; this is not a
 # complete audit of Kubernetes API requests or native runtime collection.
