@@ -32,3 +32,35 @@ func TestSelectorMatchesSpecExpressions(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyLabelRequiresKey(t *testing.T) {
+	selector := map[string]string{"role": ""}
+	spec := map[string]any{"matchLabels": map[string]any{"role": ""}}
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string
+		want   bool
+	}{
+		{"missing", nil, false},
+		{"different key", map[string]string{"other": ""}, false},
+		{"different value", map[string]string{"role": "web"}, false},
+		{"present", map[string]string{"role": ""}, true},
+		{"extra labels", map[string]string{"role": "", "app": "web"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := selectorMatches(selector, tc.labels); got != tc.want {
+				t.Errorf("selectorMatches = %v, want %v", got, tc.want)
+			}
+			if got, ok := selectorMatchesSpec(spec, tc.labels); !ok || got != tc.want {
+				t.Errorf("selectorMatchesSpec = (%v, %v), want (%v, true)", got, ok, tc.want)
+			}
+		})
+	}
+	other := map[string]string{"other": ""}
+	if stringMapsEqual(selector, other) || overlapType(selector, other) != "non-subset-intersecting" {
+		t.Fatal("distinct empty-valued keys can intersect but are neither equal nor subsets")
+	}
+	if selectorMatches(nil, selector) {
+		t.Fatal("empty Service selector must not select pods")
+	}
+}
