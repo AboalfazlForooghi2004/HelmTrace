@@ -1,6 +1,6 @@
 # Download and build HelmTrace
 
-The [installer](../../install.sh) downloads a source archive, builds the CLI with [Go 1.26.12 or later](https://go.dev/dl/) and installs it in `/usr/bin` by default. It requires `curl`, `tar` and a shell that supports `pipefail`. Use Bash if your default `sh` lacks that option.
+The [installer](../../install.sh) downloads a source archive, builds the CLI with [Go 1.26.12 or later](https://go.dev/dl/) and installs it in `/usr/bin` by default. It requires `curl`, `tar` and a POSIX shell.
 
 ## Install with curl
 
@@ -23,7 +23,7 @@ cat install.sh
 Set `INSTALL_DIR` to your preferred directory and add it to your `PATH`.
 
 ```bash
-INSTALL_DIR="$HOME/.local/bin" bash install.sh
+INSTALL_DIR="$HOME/.local/bin" sh install.sh
 export PATH="$HOME/.local/bin:$PATH"
 helmtrace version
 ```
@@ -32,10 +32,10 @@ To keep this directory on your `PATH` across sessions, add the `export` line to 
 
 ### Choose a source revision
 
-The URL above downloads the installer from `main`. By default, the script builds the `v0.1.0` revision. Set `HELMTRACE_REF` to choose another branch, tag or commit. This example builds from `main` and installs in your home directory.
+The installer downloads the current `main` source by default. Set `HELMTRACE_REF` to select a branch, tag or commit. To repeat a build from a reviewed checkout, run this command from the repository root with Git installed.
 
 ```bash
-HELMTRACE_REF=main INSTALL_DIR="$HOME/.local/bin" bash install.sh
+HELMTRACE_REF="$(git rev-parse HEAD)" INSTALL_DIR="$HOME/.local/bin" sh install.sh
 ```
 
 ## Build from source

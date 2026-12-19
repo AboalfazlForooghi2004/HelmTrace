@@ -20,9 +20,8 @@ The live test checks Deployment and Service specs before and after analyze and c
 
 ## Security baseline
 
-The first CI run on PR #4 (December 8, 2026) reported 58 symbol-level Go vulnerability findings. Quality, stability and live-smoke passed. The baseline records the GO advisory ID and affected module version (standard library entries use stdlib rather than the displayed package) reported in that run:
-https://github.com/hes4mak/HelmTrace/actions/runs/48077214884/job/147515275501
+The [initial scan](https://github.com/hes4mak/HelmTrace/actions/runs/48077214884/job/147515275501) recorded 58 advisory and version pairs. The [scan of main at 2f72786](https://github.com/hes4mak/HelmTrace/actions/runs/49848771318/job/153601952184) reported none of them, so the baseline was cleared. A returning finding now fails CI.
 
-The initial baseline is proposed for maintainer review, not a declaration that these findings are safe or false positives. Known findings remain visible as warnings and in the security job summary. New advisory/module-version pairs, scanner failures and malformed output fail CI. Findings that disappear are listed; remove entries after a fix is verified. Newly published advisories can fail CI even without a code change. The comparison does not distinguish new call paths for an already recorded pair. Run 48080182879 reported the same 58 IDs and module versions; GO-2026-6608 was displayed under a different standard library package. Normalizing the standard library module avoids that false difference. The base branch has not yet been scanned independently.
+Keep `.github/security-baseline.tsv` in the repository even when it contains only comments. Each reviewed exception uses a Go advisory ID, a tab and the affected module with its exact version. Standard library entries use `stdlib@goX.Y.Z`. Review exceptions separately and remove them when they no longer apply.
 
-Review any changes to the baseline and CI scripts before merging; do not add findings simply to make CI green. Track dependency updates separately, and remove baseline entries as fixes land. No dependency, version, tag or release is changed here. The revised workflow needs a new GitHub Actions run; the first CI run did not test the trusted label or review workflows.
+The gate requires a recognized govulncheck summary even on exit code 0. Empty or unrecognized reports fail CI. A zero count for called vulnerabilities can still include warnings about dependencies. Run `node .github/scripts/security-gate.cjs --self-test` to check the parser.

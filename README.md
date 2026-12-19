@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/hes4mak/HelmTrace/main/install.sh |
 See [docs/installation/download-guide.md](docs/installation/download-guide.md) for custom install locations and building from source.
 
 > [!TIP]
-> The [installer](install.sh) builds HelmTrace with [Go 1.26.12 or later](https://go.dev/dl/) and requires `curl` and `tar`. If your `sh` does not support `pipefail`, use `| bash`.
+> The [installer](install.sh) builds HelmTrace with [Go 1.26.12 or later](https://go.dev/dl/) and requires `curl` and `tar`. It builds from `main` by default. [Pin a revision](docs/installation/download-guide.md#choose-a-source-revision) for reproducible installs.
 
 ## Quickstart
 
