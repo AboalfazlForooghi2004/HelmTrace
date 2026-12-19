@@ -3,7 +3,7 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   push:
-    branches: [main]
+    branches: [main, ci/check-selector-intersection]
   workflow_dispatch:
 permissions:
   contents: read
