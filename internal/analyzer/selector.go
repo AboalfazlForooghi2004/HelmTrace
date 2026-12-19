@@ -192,13 +192,12 @@ func selectorsOverlap(a, b map[string]string) bool {
 }
 
 func selectorsIntersect(a, b map[string]string) bool {
+	// Only shared keys can conflict, so scan the smaller selector once.
+	if len(a) > len(b) {
+		a, b = b, a
+	}
 	for k, v := range a {
 		if bv, ok := b[k]; ok && bv != v {
-			return false
-		}
-	}
-	for k, v := range b {
-		if av, ok := a[k]; ok && av != v {
 			return false
 		}
 	}

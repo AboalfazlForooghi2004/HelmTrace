@@ -215,3 +215,25 @@ func TestSelectorAnalyzer_ClusterIPNotReportedAsExposure(t *testing.T) {
 		t.Fatalf("unexpected exposure finding: %+v", fnds)
 	}
 }
+
+func TestSelectorsIntersectSymmetric(t *testing.T) {
+	base := map[string]string{"app": "web", "role": ""}
+	for _, tc := range []struct {
+		name  string
+		other map[string]string
+		want  bool
+	}{
+		{"disjoint", map[string]string{"tier": "edge"}, true},
+		{"shared empty value", map[string]string{"role": ""}, true},
+		{"conflicting value", map[string]string{"app": "api"}, false},
+		{"empty versus nonempty", map[string]string{"role": "api"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forward := selectorsIntersect(base, tc.other)
+			reverse := selectorsIntersect(tc.other, base)
+			if forward != tc.want || reverse != tc.want {
+				t.Fatalf("forward=%t reverse=%t, want both %t", forward, reverse, tc.want)
+			}
+		})
+	}
+}
